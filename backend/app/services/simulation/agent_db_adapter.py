@@ -247,6 +247,92 @@ def thread_to_sim_traj(thread_id: str) -> dict[str, Any]:
     }
 
 
+def find_suspension(thread_id: str) -> dict[str, Any] | None:
+    """找出当前挂起、等待作答的卡（若有）。
+
+    只返回**未完成**的那个：emitSkillFile/askClarification 的 state == "call"。
+    参数全部来自库，调用方不需要解析 SSE。
+    """
+    loaded = load_thread(thread_id)
+    if not loaded:
+        return None
+    for m in loaded["messages"]:
+        parts = _parse_content(m.get("content"))
+        if not parts:
+            continue
+        md = {}
+        try:
+            md = (json.loads(m.get("content") or "") or {}).get("metadata") or {}
+        except ValueError:
+            md = {}
+        for p in parts:
+            if p.get("type") != "tool-invocation":
+                continue
+            ti = p.get("toolInvocation") or {}
+            if ti.get("state") != "call":
+                continue
+            name = ti.get("toolName")
+            if name == "askClarification":
+                args = ti.get("args") or {}
+                return {
+                    "kind": "clarification",
+                    "tool_name": name,
+                    "run_id": ti.get("runId") or md.get("runId"),
+                    "tool_call_id": ti.get("toolCallId"),
+                    "deck_id": args.get("deckId"),
+                    "title": args.get("title"),
+                    "questions": args.get("questions") or [],
+                }
+            if name == "emitSkillFile":
+                args = ti.get("args") or {}
+                suspend = md.get("suspendPayload") or {}
+                return {
+                    "kind": "overwrite",
+                    "tool_name": name,
+                    "run_id": ti.get("runId") or md.get("runId"),
+                    "tool_call_id": ti.get("toolCallId"),
+                    "path": args.get("path"),
+                    "content_len": len(args.get("content") or ""),
+                    "suspend_payload": suspend,
+                }
+    return None
+
+
+def build_resume_payload(susp: dict[str, Any], answer: dict[str, Any] | None = None) -> dict[str, Any]:
+    """按挂起类型组装 /resume 的请求体。
+
+    answer 为空时用默认策略：澄清卡选每题的第一个选项，覆盖卡同意写入。
+    """
+    answer = answer or {}
+    if susp["kind"] == "clarification":
+        if "answers" in answer:
+            body_answer = {"deckId": susp.get("deck_id"),
+                           "answers": answer["answers"]}
+        else:
+            picked = []
+            for q in susp.get("questions") or []:
+                opts = q.get("options") or []
+                if opts:
+                    picked.append({"questionId": q.get("questionId"),
+                                   "selectedOptionIds": [opts[0].get("id")]})
+            body_answer = {"deckId": susp.get("deck_id"), "answers": picked}
+        return {"type": "clarification", "runId": susp["run_id"],
+                "toolCallId": susp["tool_call_id"], "answer": body_answer}
+
+    confirmed = answer.get("confirmed", True)
+    return {"type": "overwrite", "runId": susp["run_id"],
+            "toolCallId": susp["tool_call_id"],
+            "answer": {"confirmed": bool(confirmed)}}
+
+
+def is_stable(thread_id: str) -> bool:
+    """会话是否已跑完（没有 state=call 的工具调用）。
+
+    读库前必须判这个：挂在半路的 thread 数据是半成品。
+    """
+    return find_suspension(thread_id) is None
+
+
 def list_threads(agent_id: str, date_from: str, date_to: str,
                  limit: int = 200) -> list[dict[str, Any]]:
     """列出某 agent 在时间窗内的 thread（供批量导入）。"""

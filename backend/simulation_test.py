@@ -106,10 +106,27 @@ def test_messages_from_input() -> None:
     from app.services.simulation import simulation_service as sim
     from app.responses import ServiceError
 
-    check(sim._messages_from_input({"messages": ["a", "b"]}) == ["a", "b"], "messages[] 原样")
-    check(sim._messages_from_input({"user_query": "q"}) == ["q"], "user_query 单轮")
-    check(sim._messages_from_input({"query": "q2"}) == ["q2"], "query 单轮")
-    check(sim._messages_from_input({"prompt": "q3"}) == ["q3"], "prompt 单轮")
+    msgs, ws = sim._messages_from_input({"messages": ["a", "b"]})
+    check(msgs == ["a", "b"], "messages[] 原样")
+    check(ws is None, "无工作区时返回 None")
+
+    check(sim._messages_from_input({"user_query": "q"})[0] == ["q"], "user_query 单轮")
+    check(sim._messages_from_input({"query": "q2"})[0] == ["q2"], "query 单轮")
+    check(sim._messages_from_input({"prompt": "q3"})[0] == ["q3"], "prompt 单轮")
+
+    # 04 生成的标准用例：user_query 是 dict，按 turn_N 的**数字**排序
+    got, _ = sim._messages_from_input(
+        {"user_query": {"turn_10": "j", "turn_2": "b", "turn_1": "a"}})
+    check(got == ["a", "b", "j"], "user_query dict 按数字排序（turn_10 不排到 turn_2 前）",
+          f"-> {got}")
+
+    got, _ = sim._messages_from_input({"turns": [{"query": "t1"}, {"query": "t2"}]})
+    check(got == ["t1", "t2"], "turns[] 提取 query")
+
+    _, ws = sim._messages_from_input(
+        {"user_query": "q", "initial_workspace": {"skillName": "x", "files": []}})
+    check(ws is not None and ws.get("skillName") == "x", "initial_workspace 透传")
+
     try:
         sim._messages_from_input({"nothing": 1})
         check(False, "缺消息应抛 ServiceError")
@@ -117,46 +134,158 @@ def test_messages_from_input() -> None:
         check(True, "缺消息抛 ServiceError")
 
 
+
+def _fake_traj(sid: str = "sess_123") -> dict:
+    """模拟 agent_db_adapter.thread_to_sim_traj 的返回形状。"""
+    base = {"reasoning": "", "action_sequence": ["getEditingSkill", "emitSkillFile"],
+            "interactive_cards": [], "write_confirm": None, "pending_writes": [],
+            "suspension_context": {"is_suspended": False, "suspend_tool": None},
+            "errors": []}
+    return {
+        "session_id": sid,
+        "turns": [
+            {**base, "turn": 1, "query": "第一轮", "agent_reply": "你好世界",
+             "file_actions": [{"path": "SKILL.md", "op": "upsert", "content": "c1"}]},
+            {**base, "turn": 2, "query": "第二轮", "agent_reply": "第二轮回复",
+             "reasoning": "思考中",
+             "file_actions": [{"path": "SKILL.md", "op": "upsert", "content": "c2"}]},
+        ],
+        "stable": True,
+        "_source": "agent_db",
+    }
+
+
 def test_run_simulation() -> None:
-    section("3. run_simulation 多轮编排（mock httpx）")
+    section("3. run_simulation 多轮编排（mock httpx + mock 源库）")
     from app.services.simulation import simulation_service as sim
     import httpx
 
-    session_resp = _FakeResponse(200, json_data={"result": {"id": "sess_123"}})
+    session_resp = _FakeResponse(200, json_data={"sessionId": "sess_123"})
     turn1 = _FakeResponse(200, lines=[
         'data: {"type":"text-delta","payload":{"text":"你好"}}',
-        'data: {"type":"text-delta","payload":{"text":"世界"}}',
-        "data: [DONE]",
+        'data: {"type":"finish","payload":{}}',
     ])
     turn2 = _FakeResponse(200, lines=[
         'data: {"type":"reasoning-delta","payload":{"text":"思考中"}}',
-        'data: {"type":"text-delta","payload":{"text":"第二轮回复"}}',
-        "data: [DONE]",
+        'data: {"type":"finish","payload":{}}',
     ])
     fake_client = _FakeClient(session_resp, [turn1, turn2])
 
-    orig = httpx.AsyncClient
+    orig = {"client": httpx.AsyncClient, "ensure": sim._ensure_ready,
+            "settle": sim._wait_settle, "susp": sim._wait_suspension,
+            "traj": sim.db.thread_to_sim_traj}
+
+    async def _ok(*a, **k):
+        return True
+
+    async def _none(*a, **k):
+        return None
+
     httpx.AsyncClient = lambda *a, **k: fake_client  # type: ignore[assignment]
-    # 本用例只验证多轮编排与 SSE 抽取，mock httpx 不真连服务；
-    # 因此把 _ensure_ready 的真实配置校验也 patch 掉，避免 CI 等无 config.json 环境误报 500。
-    orig_ensure = sim._ensure_ready
     sim._ensure_ready = lambda: None  # type: ignore[assignment]
+    sim._wait_settle = _ok  # type: ignore[assignment]
+    sim._wait_suspension = _none  # type: ignore[assignment]
+    sim.db.thread_to_sim_traj = lambda sid: _fake_traj(sid)  # type: ignore[assignment]
     try:
-        traj = asyncio.run(sim.run_simulation({"messages": ["第一轮", "第二轮"]}))
+        traj = asyncio.run(sim.run_simulation(
+            {"messages": ["第一轮", "第二轮"],
+             "initial_workspace": {"skillName": "x", "files": []}},
+            {"max_turns": 3}))
     finally:
-        httpx.AsyncClient = orig  # type: ignore[assignment]
-        sim._ensure_ready = orig_ensure  # type: ignore[assignment]
+        httpx.AsyncClient = orig["client"]  # type: ignore[assignment]
+        sim._ensure_ready = orig["ensure"]  # type: ignore[assignment]
+        sim._wait_settle = orig["settle"]  # type: ignore[assignment]
+        sim._wait_suspension = orig["susp"]  # type: ignore[assignment]
+        sim.db.thread_to_sim_traj = orig["traj"]  # type: ignore[assignment]
 
     check(traj["session_id"] == "sess_123", "会话 id 解析正确")
     check(len(traj["turns"]) == 2, "两轮都执行", f"-> {len(traj['turns'])}")
-    check(traj["turns"][0]["reply"] == "你好世界", "第一轮文本累积", f"-> {traj['turns'][0]['reply']}")
-    check(traj["turns"][1]["reply"] == "第二轮回复", "第二轮 text-delta 抽取")
-    check(traj["turns"][1]["reasoning"] == "思考中", "第二轮 reasoning 单独收集")
+    check(traj["turns"][0]["reply"] == "你好世界",
+          "第 1 轮 reply 来自库（不再拼 SSE）", f"-> {traj['turns'][0]['reply']}")
+    check(traj["turns"][0]["message"] == "第一轮", "query 同样以库为准")
+    check(traj["turns"][1]["reasoning"] == "思考中", "reasoning 来自库")
+    check(traj["turns"][0]["file_actions"][0]["content"] == "c1",
+          "file_actions 逐条带出（旧实现没有这个字段）")
     check(traj["final_reply"] == "第二轮回复", "final_reply 取最后一轮")
+    check(traj["source"] == "agent_db", "标记数据源为 agent_db")
+    check(traj["stable"] is True, "stable 透传")
+
+
+
+def test_resume_flow() -> None:
+    section("4. 挂起 → 自动 resume")
+    from app.services.simulation import simulation_service as sim
+    import httpx
+
+    suspended = _FakeResponse(200, lines=[
+        'data: {"type":"tool-call-suspended","payload":{}}',
+    ])
+    resumed = _FakeResponse(200, lines=['data: {"type":"finish","payload":{}}'])
+    captured: dict = {}
+
+    orig = {"client": httpx.AsyncClient, "ensure": sim._ensure_ready,
+            "settle": sim._wait_settle, "susp": sim._wait_suspension,
+            "build": sim.db.build_resume_payload, "traj": sim.db.thread_to_sim_traj}
+
+    async def _ok(*a, **k):
+        return True
+
+    async def _susp(*a, **k):
+        return {"kind": "overwrite", "run_id": "r1", "tool_call_id": "t1",
+                "path": "SKILL.md", "content_len": 10, "suspend_payload": {}}
+
+    def _build(s, answer=None):
+        captured["called"] = True
+        captured["kind"] = s.get("kind")
+        return {"type": "overwrite", "runId": "r1", "toolCallId": "t1",
+                "answer": {"confirmed": True}}
+
+    httpx.AsyncClient = lambda *a, **k: _FakeClient(  # type: ignore[assignment]
+        _FakeResponse(200, json_data={"sessionId": "sess_r"}), [suspended, resumed])
+    sim._ensure_ready = lambda: None  # type: ignore[assignment]
+    sim._wait_settle = _ok  # type: ignore[assignment]
+    sim._wait_suspension = _susp  # type: ignore[assignment]
+    sim.db.build_resume_payload = _build  # type: ignore[assignment]
+    sim.db.thread_to_sim_traj = lambda sid: _fake_traj(sid)  # type: ignore[assignment]
+    try:
+        r = asyncio.run(sim.run_simulation({"messages": ["改一下"]}))
+    finally:
+        httpx.AsyncClient = orig["client"]  # type: ignore[assignment]
+        sim._ensure_ready = orig["ensure"]  # type: ignore[assignment]
+        sim._wait_settle = orig["settle"]  # type: ignore[assignment]
+        sim._wait_suspension = orig["susp"]  # type: ignore[assignment]
+        sim.db.build_resume_payload = orig["build"]  # type: ignore[assignment]
+        sim.db.thread_to_sim_traj = orig["traj"]  # type: ignore[assignment]
+
+    check(captured.get("called") is True, "检测到挂起后调用了 resume 构造")
+    check(captured.get("kind") == "overwrite", "挂起类型正确传入")
+    check(r["turns"][0]["resume_rounds"] == 1, "resume 轮次记为 1",
+          f"-> {r['turns'][0]['resume_rounds']}")
+
+    # resume_policy=none：不应触发作答
+    captured.clear()
+    httpx.AsyncClient = lambda *a, **k: _FakeClient(  # type: ignore[assignment]
+        _FakeResponse(200, json_data={"sessionId": "sess_n"}),
+        [_FakeResponse(200, lines=['data: {"type":"tool-call-suspended","payload":{}}'])])
+    sim._ensure_ready = lambda: None  # type: ignore[assignment]
+    sim._wait_settle = _ok  # type: ignore[assignment]
+    sim.db.thread_to_sim_traj = lambda sid: _fake_traj(sid)  # type: ignore[assignment]
+    try:
+        r2 = asyncio.run(sim.run_simulation({"messages": ["x"]},
+                                            {"resume_policy": "none"}))
+    finally:
+        httpx.AsyncClient = orig["client"]  # type: ignore[assignment]
+        sim._ensure_ready = orig["ensure"]  # type: ignore[assignment]
+        sim._wait_settle = orig["settle"]  # type: ignore[assignment]
+        sim.db.build_resume_payload = orig["build"]  # type: ignore[assignment]
+        sim.db.thread_to_sim_traj = orig["traj"]  # type: ignore[assignment]
+
+    check(not captured, "resume_policy=none 时不自动作答")
+    check(r2["turns"][0]["resume_rounds"] == 0, "该策略下轮次为 0")
 
 
 def test_post_process() -> None:
-    section("4. post_process 按 output_schema 提字段")
+    section("5. post_process 按 output_schema 提字段")
     from app.services.result_processing import post_processor as pp
 
     traj = {
@@ -196,6 +325,7 @@ def main() -> int:
     test_sse_parsing()
     test_messages_from_input()
     test_run_simulation()
+    test_resume_flow()
     test_post_process()
 
     print(f"\n{'=' * 58}")

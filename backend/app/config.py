@@ -295,6 +295,7 @@ class AgentApiSettings:
     """
     base_url: str
     user_id: str
+    agent_id: str = ""
 
     @property
     def ready(self) -> bool:
@@ -311,6 +312,7 @@ def agent_api_settings() -> AgentApiSettings:
         base_url=_pick("AGENT_API_BASE_URL", api, "base_url",
                        "https://drama-agent-oversea.jzexample.com").rstrip("/"),
         user_id=_pick("AGENT_API_USER_ID", api, "user_id", "4"),
+        agent_id=_pick("AGENT_API_AGENT_ID", api, "agent_id", "skill-edit-agent"),
     )
 
 

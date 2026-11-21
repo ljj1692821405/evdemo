@@ -1,66 +1,92 @@
 # -*- coding: utf-8 -*-
 """Agent 仿真服务：驱动被评测的 Agent 跑多轮会话，产出标准化轨迹。
 
-对接协议（参考 适配业务参考/02_本地自动化流水线/01_simulate_single.py）：
-  1. 建会话：POST {base_url}/bff/agent/v1/sessions  -> 拿 session_id
-  2. 发消息：POST {base_url}/bff/agent/v1/sessions/{sid}/messages  -> 返回 SSE 流
-  3. 逐行解析 SSE，累积本轮回复文本与工具事件，得到一轮的结果
-  4. 多轮按顺序发送，拼成一条 trajectory
+架构（2026-11 换血后）：
+    HTTP 只负责「把 Agent 跑起来」，**数据一律回库读**。
 
-凭据（base_url / cookie）来自 config.json 顶层，由 sim_settings() 统一读取。
-全程只做"把 Agent 跑起来并收集产出"，不做评分——评分是后续裁判环节的事。
+  1. 建会话：POST {base}/v1/sessions                    → session_id
+  2. 发消息：POST {base}/v1/sessions/{sid}/messages     → SSE（仅作完成信号）
+  3. 挂起：  POST {base}/v1/sessions/{sid}/resume       → 继续同一轮
+  4. 取数：  agent_db_adapter.thread_to_sim_traj(sid)   ← 真正的数据源
+
+为什么不再解析 SSE：
+    SSE 给的是增量文本，resume 后不补发全量，拼出来的 reply 与库里不一致；
+    库里存的是 AI SDK v2 结构化 parts，file_actions.content 逐字节准确
+    （已验收 12/12）。所以 SSE 只判断 finish / tool-call-suspended 两个事件。
+
+凭据：config.json → AgentSource.agent_api（无需 cookie，只带 x-user-id）。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any
 
 import httpx
 
-from ...config import sim_settings
+from ...config import agent_api_settings, sim_settings
 from ...responses import ServiceError
+from .. import agent_db_service
+from . import agent_db_adapter as db
 
 log = logging.getLogger(__name__)
 
+# 挂起后最多自动作答几轮（一顿对话里可能先澄清、再确认写入）
+MAX_RESUME_ROUNDS = 4
+# 发完消息后等库落盘的轮询参数（秒）
+DB_SETTLE_TIMEOUT = 8.0
+DB_SETTLE_INTERVAL = 0.25
+
 
 def _headers() -> dict[str, str]:
-    cfg = sim_settings()
+    cfg = agent_api_settings()
     return {
         "Content-Type": "application/json",
-        "Cookie": cfg.cookie,
-        "x-client-platform": "web",
-        "User-Agent": "EvalPlatformBackend/1.0",
+        # x-user-id 决定数据归属（mastra_threads.resourceId），不是鉴权 token
+        "x-user-id": cfg.user_id,
     }
 
 
 def _ensure_ready() -> None:
-    cfg = sim_settings()
+    cfg = agent_api_settings()
     if not cfg.base_url:
-        raise ServiceError("未配置仿真 base_url（config.json 顶层 base_url 或环境变量 SIM_BASE_URL）", 500)
-    if not cfg.cookie:
-        raise ServiceError("未配置仿真 cookie（config.json 顶层 cookie 或环境变量 SIM_COOKIE）", 500)
+        raise ServiceError(
+            "未配置 Agent 直连地址（config.json 的 AgentSource.agent_api.base_url）", 500)
+    if not agent_db_ready():
+        raise ServiceError(
+            "未配置 Agent 源库（config.json 的 AgentSource.postgres），无法回读数据", 500)
 
 
-async def _create_session(client: httpx.AsyncClient, title: str) -> str:
+def agent_db_ready() -> bool:
+    from ...config import agent_source_settings
+    return agent_source_settings().ready
+
+
+async def _create_session(client: httpx.AsyncClient, title: str,
+                          agent_id: str = "") -> str:
     """建立一次会话，返回 session_id。"""
-    cfg = sim_settings()
-    url = f"{cfg.base_url}/bff/agent/v1/sessions"
-    payload = {"agentId": cfg.agent_id, "title": title}
+    cfg = agent_api_settings()
+    url = f"{cfg.base_url}/v1/sessions"
+    payload = {"agentId": agent_id or cfg.agent_id or sim_settings().agent_id,
+               "title": title}
     try:
         resp = await client.post(url, headers=_headers(), json=payload)
     except httpx.HTTPError as exc:
-        raise ServiceError(f"连接仿真服务失败：{exc}", 502) from exc
+        raise ServiceError(f"连接 Agent 失败：{exc}", 502) from exc
 
     if resp.status_code not in (200, 201):
-        raise ServiceError(f"创建仿真会话失败 HTTP {resp.status_code}：{resp.text[:300]}", 502)
+        raise ServiceError(
+            f"创建仿真会话失败 HTTP {resp.status_code}：{resp.text[:300]}", 502)
 
     data = resp.json()
     sid = (data.get("result") or {}).get("id") or data.get("sessionId")
     if not sid:
-        raise ServiceError(f"无法从仿真响应解析 sessionId：{str(data)[:300]}", 502)
+        raise ServiceError(f"无法从响应解析 sessionId：{str(data)[:300]}", 502)
     return str(sid)
+
 
 
 def _parse_sse_line(line: str) -> dict[str, Any] | None:
@@ -127,67 +153,182 @@ def _extract_reasoning(chunk: dict[str, Any]) -> str:
 
 
 
-async def _send_message(client: httpx.AsyncClient, session_id: str, message: str) -> dict[str, Any]:
-    """发一轮消息并消费 SSE 流，返回这一轮的汇总结果。"""
-    cfg = sim_settings()
-    url = f"{cfg.base_url}/bff/agent/v1/sessions/{session_id}/messages"
-    payload = {"content": {"prompt": message, "refs": []}}
+async def _send_turn(client: httpx.AsyncClient, session_id: str, message: str,
+                     editing_skill: dict[str, Any] | None = None) -> dict[str, Any]:
+    """发一轮消息。SSE **只**用来判断「结束了」还是「挂起了」，正文一律不取。
+
+    editing_skill 是 case 的 initial_workspace：
+      - 带它 → Agent 会认为在改**用户既有**工作区，覆盖前弹确认卡
+      - 不带 → Agent 改自己刚创建的文件，直接写，不弹卡
+    """
+    cfg = agent_api_settings()
+    url = f"{cfg.base_url}/v1/sessions/{session_id}/messages"
+    payload = {"content": {"prompt": message, "refs": []},
+               "editingSkill": editing_skill}
 
     started = time.perf_counter()
-    text_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    events: list[dict[str, Any]] = []
-
+    events = suspended = 0
+    finished = False
     try:
         async with client.stream("POST", url, headers=_headers(), json=payload) as resp:
             if resp.status_code >= 400:
                 body = await resp.aread()
                 raise ServiceError(
-                    f"仿真发送消息失败 HTTP {resp.status_code}：{body.decode('utf-8', 'replace')[:300]}",
-                    502,
-                )
+                    f"仿真发送消息失败 HTTP {resp.status_code}："
+                    f"{body.decode('utf-8', 'replace')[:300]}", 502)
             async for raw in resp.aiter_lines():
                 chunk = _parse_sse_line(raw)
                 if chunk is None:
                     continue
-                events.append(chunk)
-                piece = _extract_text(chunk)
-                if piece:
-                    text_parts.append(piece)
-                think = _extract_reasoning(chunk)
-                if think:
-                    reasoning_parts.append(think)
+                events += 1
+                t = chunk.get("type")
+                if t == "tool-call-suspended":
+                    suspended = 1
+                elif t == "finish":
+                    finished = True
+                    break
     except httpx.HTTPError as exc:
         raise ServiceError(f"仿真流式请求失败：{exc}", 502) from exc
 
     return {
         "message": message,
-        "reply": "".join(text_parts),
-        "reasoning": "".join(reasoning_parts),
-        "event_count": len(events),
+        "suspended": bool(suspended),
+        "finished": finished,
+        "event_count": events,
         "latency_ms": int((time.perf_counter() - started) * 1000),
     }
 
 
-def _messages_from_input(input_data: dict[str, Any]) -> list[str]:
-    """从一个 case 的输入里解析出"要依次发送的多轮消息"。
+async def _resume(client: httpx.AsyncClient, session_id: str,
+                  payload: dict[str, Any]) -> dict[str, Any]:
+    """回答挂起的卡。返回结构与 _send_turn 一致。"""
+    cfg = agent_api_settings()
+    url = f"{cfg.base_url}/v1/sessions/{session_id}/resume"
 
-    兼容几种常见写法：
-      - {"messages": ["第一轮", "第二轮"]}
-      - {"user_query": "单轮问题"} / {"query": ...} / {"prompt": ...}
+    started = time.perf_counter()
+    events = suspended = 0
+    finished = False
+    try:
+        async with client.stream("POST", url, headers=_headers(), json=payload) as resp:
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                raise ServiceError(
+                    f"resume 失败 HTTP {resp.status_code}："
+                    f"{body.decode('utf-8', 'replace')[:300]}", 502)
+            async for raw in resp.aiter_lines():
+                chunk = _parse_sse_line(raw)
+                if chunk is None:
+                    continue
+                events += 1
+                t = chunk.get("type")
+                if t == "tool-call-suspended":
+                    suspended = 1
+                elif t == "finish":
+                    finished = True
+                    break
+    except httpx.HTTPError as exc:
+        raise ServiceError(f"resume 请求失败：{exc}", 502) from exc
+
+    return {"suspended": bool(suspended), "finished": finished,
+            "event_count": events,
+            "latency_ms": int((time.perf_counter() - started) * 1000)}
+
+
+async def _wait_suspension(session_id: str, timeout: float = DB_SETTLE_TIMEOUT):
+    """等**挂起信息**落库：轮询到 find_suspension 有结果为止。
+
+    注意与 _wait_settle 的区别：
+      _wait_settle      → 等「没有挂起」，用于整轮结束
+      _wait_suspension  → 等「出现挂起」，用于准备 resume
+    在 resume 前用错前者会白等到超时（因为挂起还在，永远不满足）。
     """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        try:
+            susp = await asyncio.to_thread(db.find_suspension, session_id)
+            if susp:
+                return susp
+        except ServiceError:
+            pass
+        await asyncio.sleep(DB_SETTLE_INTERVAL)
+    log.warning("会话 %s 在 %.1fs 内未发现挂起记录", session_id, timeout)
+    return None
+
+
+async def _wait_settle(session_id: str, timeout: float = DB_SETTLE_TIMEOUT) -> bool:
+    """等库里落盘完成：轮询到该会话没有 state=call 的工具调用为止。
+
+    psycopg 是同步驱动，放进线程避免阻塞事件循环。
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        try:
+            if await asyncio.to_thread(db.is_stable, session_id):
+                return True
+        except ServiceError:
+            pass  # 刚建会话时表里可能还没有记录
+        await asyncio.sleep(DB_SETTLE_INTERVAL)
+    log.warning("会话 %s 在 %.1fs 内未落盘稳定", session_id, timeout)
+    return False
+
+
+
+def _messages_from_input(input_data: dict[str, Any]) -> tuple[list[str], dict[str, Any] | None]:
+    """解析出「要依次发送的多轮消息」和「初始工作区」。
+
+    兼容的写法（按优先级）：
+      - {"messages": ["第一轮", "第二轮"]}
+      - {"turns": [{"query": "..."}, {"query": "..."}]}
+      - {"user_query": {"turn_1": "...", "turn_2": "..."}}   ← 04 生成的标准用例
+      - {"user_query": "单轮问题"} / {"query"} / {"prompt"}
+      - {"initial_workspace": {...}}                        ← 可选，带工作区才弹确认卡
+    """
+    workspace = input_data.get("initial_workspace")
+    if not isinstance(workspace, dict) or not workspace:
+        workspace = None
+
     msgs = input_data.get("messages")
     if isinstance(msgs, list) and msgs:
-        return [str(m) for m in msgs if str(m).strip()]
+        return [str(m) for m in msgs if str(m).strip()], workspace
+
+    turns = input_data.get("turns")
+    if isinstance(turns, list) and turns:
+        out = []
+        for t in turns:
+            if isinstance(t, dict):
+                q = t.get("query") or t.get("prompt") or t.get("message")
+            else:
+                q = t
+            if isinstance(q, str) and q.strip():
+                out.append(q.strip())
+        if out:
+            return out, workspace
+
+    qd = input_data.get("user_query")
+    if isinstance(qd, dict) and qd:
+        # turn_1 / turn_2 ... 按数字排序，避免 turn_10 排在 turn_2 前面
+        def _num(key: Any) -> int:
+            m = re.search(r"\d+", str(key))
+            return int(m.group()) if m else 999
+        ordered = sorted(qd.values(), key=lambda v: 0)  # 保持插入顺序兜底
+        if all(re.search(r"\d+", str(k)) for k in qd):
+            ordered = [qd[k] for k in sorted(qd, key=_num)]
+        out = [str(v).strip() for v in ordered if isinstance(v, str) and str(v).strip()]
+        if out:
+            return out, workspace
 
     for key in ("user_query", "query", "prompt"):
         val = input_data.get(key)
         if isinstance(val, str) and val.strip():
-            return [val.strip()]
+            return [val.strip()], workspace
 
     raise ServiceError(
-        "case 输入缺少可发送的消息（需 messages[] 或 user_query / query / prompt）", 400
+        "case 输入缺少可发送的消息（需 messages[] / turns[] / user_query / query / prompt）",
+        400,
     )
+
 
 
 async def run_simulation(
@@ -197,64 +338,124 @@ async def run_simulation(
 ) -> dict[str, Any]:
     """对单个 case 跑一次完整仿真，返回标准化轨迹。
 
-    返回结构：
+    对外契约（task_executor 依赖，不能变）：
       {
-        "session_id": "...",
-        "turns": [{"turn": 1, "message": "...", "reply": "...", ...}, ...],
-        "final_reply": "最后一轮回复",
-        "total_latency_ms": 1234
+        "session_id": str,
+        "turns": [{"turn", "message", "reply", "event_count", "latency_ms"}],
+        "final_reply": str,
+        "total_latency_ms": int,
       }
+    在其上新增（向后兼容，旧调用方忽略即可）：
+      turns[].action_sequence / file_actions / write_confirm / interactive_cards
+      "trajectory": 完整 sim_traj，"stable": 是否跑完，"source": "agent_db"
     """
     _ensure_ready()
+    sim_cfg = simulation_config or {}
     cfg = sim_settings()
-    simulation_config = simulation_config or {}
 
-    messages = _messages_from_input(input_data)
-    max_turns = int(simulation_config.get("max_turns") or cfg.max_turns)
+    messages, workspace = _messages_from_input(input_data)
+    max_turns = int(sim_cfg.get("max_turns") or cfg.max_turns or 10)
     if len(messages) > max_turns:
         messages = messages[:max_turns]
 
+    policy = str(sim_cfg.get("resume_policy") or "auto").lower()
+    max_resume = int(sim_cfg.get("max_resume") or MAX_RESUME_ROUNDS)
+    timeout = float(sim_cfg.get("timeout") or cfg.timeout or 120)
+    agent_id = str(input_data.get("agent_id") or "")
+
     started = time.perf_counter()
-    turns: list[dict[str, Any]] = []
+    timings: list[dict[str, Any]] = []
 
     async with httpx.AsyncClient(
-        timeout=cfg.timeout,
+        timeout=timeout,
         limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
     ) as client:
-        session_id = await _create_session(client, title)
+        sid = await _create_session(client, title, agent_id)
         for idx, msg in enumerate(messages, start=1):
-            result = await _send_message(client, session_id, msg)
-            result["turn"] = idx
-            turns.append(result)
+            # 只在首轮带工作区：模拟「用户上传了一次文件，之后继续改」
+            ws = workspace if idx == 1 else None
+            r = await _send_turn(client, sid, msg, ws)
+
+            resume_rounds = 0
+            while r["suspended"] and policy != "none" and resume_rounds < max_resume:
+                # 挂起参数必须从库读，SSE 里没有 toolCallId
+                susp = await _wait_suspension(sid)
+                if not susp:
+                    break
+                log.info("会话 %s 第 %d 轮挂起(%s)，自动作答第 %d 次",
+                         sid, idx, susp["kind"], resume_rounds + 1)
+                r = await _resume(client, sid, db.build_resume_payload(susp))
+                resume_rounds += 1
+
+            timings.append({"turn": idx, "event_count": r["event_count"],
+                            "latency_ms": r["latency_ms"],
+                            "resume_rounds": resume_rounds})
+
+        stable = await _wait_settle(sid)
+        traj = await asyncio.to_thread(db.thread_to_sim_traj, sid)
+
+    turns: list[dict[str, Any]] = []
+    for i, t in enumerate(traj.get("turns") or []):
+        tm = timings[i] if i < len(timings) else {}
+        turns.append({
+            # —— 旧契约字段 ——
+            "turn": t["turn"],
+            "message": t["query"],
+            "reply": t["agent_reply"],
+            "event_count": tm.get("event_count", 0),
+            "latency_ms": tm.get("latency_ms", 0),
+            # —— 本次新增：全部直接来自库，不经 SSE 拼接 ——
+            "resume_rounds": tm.get("resume_rounds", 0),
+            "reasoning": t["reasoning"],
+            "action_sequence": t["action_sequence"],
+            "file_actions": t["file_actions"],
+            "interactive_cards": t["interactive_cards"],
+            "write_confirm": t["write_confirm"],
+            "pending_writes": t["pending_writes"],
+            "suspension_context": t["suspension_context"],
+            "errors": t["errors"],
+        })
 
     return {
-        "session_id": session_id,
+        "session_id": sid,
         "turns": turns,
         "final_reply": turns[-1]["reply"] if turns else "",
         "total_latency_ms": int((time.perf_counter() - started) * 1000),
+        "trajectory": traj,
+        "stable": bool(stable and traj.get("stable")),
+        "source": "agent_db",
     }
 
 
+
 async def probe() -> dict[str, Any]:
-    """连通性自检：建一个会话即可验证 base_url 与 cookie 是否有效。"""
-    cfg = sim_settings()
+    """连通性自检：① 能建会话 ② 源库可读且只读生效。"""
+    cfg = agent_api_settings()
     if not cfg.ready:
-        return {"ok": False, "stage": "config", "error": "base_url 或 cookie 未配置"}
+        return {"ok": False, "stage": "api_config",
+                "error": "AgentSource.agent_api.base_url 未配置"}
+    if not agent_db_ready():
+        return {"ok": False, "stage": "db_config",
+                "error": "AgentSource.postgres 未配置（数据要从库读，缺了无法评测）"}
 
     started = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=cfg.timeout) as client:
-            session_id = await _create_session(client, "连通性自检")
+        async with httpx.AsyncClient(timeout=30) as client:
+            sid = await _create_session(client, "连通性自检")
     except ServiceError as exc:
-        return {"ok": False, "stage": "session", "error": exc.message, "base_url": cfg.base_url}
+        return {"ok": False, "stage": "session", "error": exc.message,
+                "base_url": cfg.base_url}
 
+    db_result = await asyncio.to_thread(agent_db_service.probe)
     return {
         "ok": True,
         "stage": "session",
         "base_url": cfg.base_url,
+        "user_id": cfg.user_id,
         "agent_id": cfg.agent_id,
-        "cookie_masked": cfg.masked_cookie,
-        "session_id": session_id,
+        "session_id": sid,
         "latency_ms": int((time.perf_counter() - started) * 1000),
+        "db": db_result,
     }
+
 
