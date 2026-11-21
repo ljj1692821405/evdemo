@@ -237,6 +237,83 @@ def sim_settings() -> SimSettings:
     )
 
 
+@dataclass(frozen=True)
+class AgentSourceSettings:
+    """Agent 侧数据源（Mastra 运行时库）—— **只读**。
+
+    刻意与 pg_settings() 分开：
+      pg_settings()      → 平台自有库 HeyReel_Eval，可读写
+      agent_source()     → Agent 库 drama-agent-oversea，只允许 SELECT
+
+    源库账号实测拥有 INSERT/UPDATE/DELETE/TRUNCATE 全权，数据库层面不拦。
+    只读由连接侧强制（agent_db_service 里 conn.read_only = True），
+    因此**这两个库绝不能共用连接函数或连接池**。
+    """
+    host: str
+    port: int
+    user: str
+    pwd: str
+    db: str
+    schema: str
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.host and self.user and self.db)
+
+    def conninfo(self) -> str:
+        return (
+            f"host={self.host} port={self.port} user={self.user} "
+            f"password={self.pwd} dbname={self.db} connect_timeout=8 "
+            # application_name 带 _reader 后缀，DBA 侧一眼能看出这是只读连接
+            f"application_name=eval_platform_reader"
+        )
+
+
+@lru_cache(maxsize=1)
+def agent_source_settings() -> AgentSourceSettings:
+    """Agent 源库连接参数（config.json → AgentSource.postgres）。"""
+    sec = _section("AgentSource", "agent_source", "agentSource")
+    pg = sec.get("postgres")
+    if not isinstance(pg, dict):
+        pg = sec  # 兼容有人把 postgres 段拍平写
+    return AgentSourceSettings(
+        host=_pick("AGENT_PG_HOST", pg, "host"),
+        port=int(_pick("AGENT_PG_PORT", pg, "port", "5433") or 5433),
+        user=_pick("AGENT_PG_USER", pg, "user"),
+        pwd=_pick("AGENT_PG_PWD", pg, "pwd") or _pick("AGENT_PG_PWD", pg, "password"),
+        db=_pick("AGENT_PG_DB", pg, "db") or _pick("AGENT_PG_DB", pg, "database"),
+        schema=_pick("AGENT_PG_SCHEMA", pg, "schema", "mastra_runtime"),
+    )
+
+
+@dataclass(frozen=True)
+class AgentApiSettings:
+    """直连 Agent 的 HTTP 配置（config.json → AgentSource.agent_api）。
+
+    与 SimSettings 的区别：SimSettings 是旧的 bff + cookie 链路，
+    这里是绕过 bff 的直连方式，不需要 cookie，只需 x-user-id。
+    """
+    base_url: str
+    user_id: str
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.base_url)
+
+
+@lru_cache(maxsize=1)
+def agent_api_settings() -> AgentApiSettings:
+    sec = _section("AgentSource", "agent_source", "agentSource")
+    api = sec.get("agent_api")
+    if not isinstance(api, dict):
+        api = {}
+    return AgentApiSettings(
+        base_url=_pick("AGENT_API_BASE_URL", api, "base_url",
+                       "https://drama-agent-oversea.jzexample.com").rstrip("/"),
+        user_id=_pick("AGENT_API_USER_ID", api, "user_id", "4"),
+    )
+
+
 @lru_cache(maxsize=1)
 def feishu_settings() -> FeishuSettings:
     sec = _section("feishu", "lark", "Feishu")
