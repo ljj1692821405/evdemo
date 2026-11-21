@@ -125,7 +125,16 @@ def test_messages_from_input() -> None:
 
     _, ws = sim._messages_from_input(
         {"user_query": "q", "initial_workspace": {"skillName": "x", "files": []}})
-    check(ws is not None and ws.get("skillName") == "x", "initial_workspace 透传")
+    check(ws is not None and ws.get("skillName") == "x", "initial_workspace 透传（对象）")
+
+    # task_router 的示例里 initial_workspace 写成了字符串 "{}"，必须兼容
+    _, ws = sim._messages_from_input(
+        {"user_query": "q", "initial_workspace": '{"skillName": "y"}'})
+    check(ws is not None and ws.get("skillName") == "y", "initial_workspace 兼容 JSON 字符串")
+
+    _, ws = sim._messages_from_input(
+        {"user_query": "q", "initial_workspace": "not-json"})
+    check(ws is None, "非法 JSON 字符串不崩，按无工作区处理")
 
     try:
         sim._messages_from_input({"nothing": 1})

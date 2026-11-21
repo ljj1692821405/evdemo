@@ -286,6 +286,13 @@ def _messages_from_input(input_data: dict[str, Any]) -> tuple[list[str], dict[st
       - {"initial_workspace": {...}}                        ← 可选，带工作区才弹确认卡
     """
     workspace = input_data.get("initial_workspace")
+    # 兼容三种写法：对象 / JSON 字符串 / 空
+    if isinstance(workspace, str):
+        try:
+            workspace = json.loads(workspace) if workspace.strip() else None
+        except ValueError:
+            log.warning("initial_workspace 不是合法 JSON 字符串，已忽略")
+            workspace = None
     if not isinstance(workspace, dict) or not workspace:
         workspace = None
 
