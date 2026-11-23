@@ -69,6 +69,26 @@ def execute(
         raise ServiceError(f"PostgreSQL 执行失败：{exc}", 502) from exc
 
 
+def execute_many(sql: str, seq_of_params: list[tuple[Any, ...]]) -> int:
+    """批量执行写 SQL（executemany），返回累计受影响行数。
+
+    为什么单独提供：任务明细一次要写 N 行（一个任务可能有几百条 case），
+    逐行调用 execute() 会开 N 个连接，在 PG 上表现为连接风暴。
+    这里复用同一个连接、同一个事务。
+    """
+    _require_driver()
+    if not seq_of_params:
+        return 0
+    try:
+        with psycopg.connect(_conninfo(), row_factory=dict_row) as conn:
+            with conn.cursor() as cur:
+                cur.executemany(sql, seq_of_params)
+                return int(cur.rowcount if cur.rowcount and cur.rowcount > 0
+                           else len(seq_of_params))
+    except psycopg.Error as exc:  # type: ignore[union-attr]
+        raise ServiceError(f"PostgreSQL 批量执行失败：{exc}", 502) from exc
+
+
 def probe() -> dict[str, Any]:
     """分层探测：TCP → 登录 → 元信息，返回每一步结果，便于定位问题。"""
     cfg = pg_settings()

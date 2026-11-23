@@ -237,7 +237,12 @@ export type SimJobStatus = 'pending' | 'running' | 'completed' | 'partial_failed
 export type SimJob = {
   id: string
   datasetId: string
+  /** @deprecated 旧「仿真脚本」时代的名；后端任务请用 flowId */
   script: string
+  /** 后端流程 ID（真实任务才有，mock 示例数据为空） */
+  flowId?: string
+  /** 后端流程名，由 /api/flows 翻译而来，仅用于展示 */
+  flowName?: string
   status: SimJobStatus
   done: number
   total: number
@@ -300,19 +305,7 @@ export const simJobs: SimJob[] = demoRuns.map((r) => ({
   errors: [],
 }))
 
-export const snapshots: Snapshot[] = demoRuns.map((r) => ({
-  id: r.snapshotId,
-  jobId: r.jobId,
-  datasetId: r.datasetId,
-  cases: 1,
-  turns: r.c.turns.length,
-  frozenAt: r.at,
-  status: 'completed',
-  missingCases: 0,
-  note: r.note,
-  stageId: r.stageId,
-  configVersionId: r.configVersionId,
-}))
+export const snapshots: Snapshot[] = []
 
 export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed'
 

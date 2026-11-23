@@ -208,6 +208,64 @@ def init_db() -> None:
                 cur.execute("ALTER TABLE eval_results ADD COLUMN IF NOT EXISTS agent_id VARCHAR(100) DEFAULT '';")
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_results_scope ON eval_results(org_id, product_line_id, agent_id);")
 
+                # ========== 任务明细（每 case 一行的执行进度） ==========
+                #
+                # 为什么需要它：eval_tasks 只记"这次任务一共几条 / 完成几条"，
+                # eval_results 只记"跑完的结果"。中间的"哪条还没跑、哪条正在跑、
+                # 谁在跑、跑到一半进程死了怎么办"没有任何记录，于是：
+                #   - 进程崩溃 → 任务永远停在 running，只能整任务重跑
+                #   - 重跑 → eval_results 里同一 case 出现多行（表上没唯一键）
+                #   - 想并行 → 两个 worker 可能抢到同一条 case
+                # 这张表把每一条 case 变成一行带状态的事实，上面三个问题一并解决。
+                print("[*] 创建 eval_task_items 表（任务明细/执行进度）...")
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS eval_task_items (
+                        id BIGSERIAL PRIMARY KEY,
+                        task_id VARCHAR(100) NOT NULL,
+                        case_id VARCHAR(200) NOT NULL,
+                        seq INT NOT NULL DEFAULT 0,
+
+                        -- pending / running / done / failed
+                        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                        attempt INT NOT NULL DEFAULT 0,
+
+                        -- 跑完后指向 eval_results.id；为空表示还没结果
+                        result_id BIGINT,
+                        error TEXT,
+
+                        -- 领取该行的工作者标识与租约到期时间。
+                        -- 租约过期即可认为工作者已死，该行可被回收重跑。
+                        worker VARCHAR(100),
+                        lease_until TIMESTAMP,
+
+                        started_at TIMESTAMP,
+                        finished_at TIMESTAMP,
+
+                        -- 与其它表一致的租户三元组，便于按租户统计/限流
+                        org_id VARCHAR(100) DEFAULT 'default',
+                        product_line_id VARCHAR(100) DEFAULT '',
+                        agent_id VARCHAR(100) DEFAULT '',
+
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                        -- 同一次任务里同一条 case 只许有一行：防重复的硬保险
+                        UNIQUE (task_id, case_id)
+                    );
+                """)
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_task_items_task ON eval_task_items(task_id);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_task_items_status ON eval_task_items(status);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_task_items_lease ON eval_task_items(lease_until) WHERE status = 'running';")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_task_items_scope ON eval_task_items(org_id, product_line_id, agent_id);")
+
+                # 结果表补 case_id：否则"这条结果属于哪条 case"只藏在 input_data 这个 JSON 里，
+                # 数据库层无法阻止同一次任务重复写入同一条 case 的结果。
+                cur.execute("ALTER TABLE eval_results ADD COLUMN IF NOT EXISTS case_id VARCHAR(200);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_results_case_id ON eval_results(case_id);")
+                # 幂等硬保险：同一次任务里的同一条 case 只允许一行结果。
+                # 历史行 case_id 为 NULL，而 PG 里 NULL 互不相等，所以不会撞。
+                cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_results_task_case ON eval_results(task_id, case_id);")
+
                 print("[*] 创建 eval_datasets 表（数据集）...")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS eval_datasets (

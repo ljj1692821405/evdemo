@@ -65,6 +65,24 @@ def agent_db_ready() -> bool:
     return agent_source_settings().ready
 
 
+def _describe_http_error(exc: Exception, timeout: float | None = None) -> str:
+    """把 httpx 异常转成可排查的文案。
+
+    httpx 的 ReadTimeout / ConnectTimeout 的 str() 是**空字符串**，
+    直接拼进消息会得到「仿真流式请求失败：」这种毫无信息量的报错
+    （2026-11-23 线上就撞上过：实际是 timeout=1 的流程配置导致秒断）。
+    这里至少带上异常类型；超时类再补上当前阈值，方便一眼看出配置问题。
+    """
+    detail = str(exc).strip() or exc.__class__.__name__
+    if isinstance(exc, httpx.TimeoutException):
+        if timeout:
+            detail += (f"（当前 timeout={timeout}s；流式响应下它表示"
+                       f"「两个数据块之间的最长等待」，不是整轮上限）")
+        else:
+            detail += "（请求超时）"
+    return detail
+
+
 async def _create_session(client: httpx.AsyncClient, title: str,
                           agent_id: str = "") -> str:
     """建立一次会话，返回 session_id。"""
@@ -75,7 +93,8 @@ async def _create_session(client: httpx.AsyncClient, title: str,
     try:
         resp = await client.post(url, headers=_headers(), json=payload)
     except httpx.HTTPError as exc:
-        raise ServiceError(f"连接 Agent 失败：{exc}", 502) from exc
+        raise ServiceError(
+            f"连接 Agent 失败：{_describe_http_error(exc)}", 502) from exc
 
     if resp.status_code not in (200, 201):
         raise ServiceError(
@@ -154,7 +173,8 @@ def _extract_reasoning(chunk: dict[str, Any]) -> str:
 
 
 async def _send_turn(client: httpx.AsyncClient, session_id: str, message: str,
-                     editing_skill: dict[str, Any] | None = None) -> dict[str, Any]:
+                     editing_skill: dict[str, Any] | None = None,
+                     timeout: float | None = None) -> dict[str, Any]:
     """发一轮消息。SSE **只**用来判断「结束了」还是「挂起了」，正文一律不取。
 
     editing_skill 是 case 的 initial_workspace：
@@ -188,7 +208,8 @@ async def _send_turn(client: httpx.AsyncClient, session_id: str, message: str,
                     finished = True
                     break
     except httpx.HTTPError as exc:
-        raise ServiceError(f"仿真流式请求失败：{exc}", 502) from exc
+        raise ServiceError(
+            f"仿真流式请求失败：{_describe_http_error(exc, timeout)}", 502) from exc
 
     return {
         "message": message,
@@ -200,7 +221,8 @@ async def _send_turn(client: httpx.AsyncClient, session_id: str, message: str,
 
 
 async def _resume(client: httpx.AsyncClient, session_id: str,
-                  payload: dict[str, Any]) -> dict[str, Any]:
+                  payload: dict[str, Any],
+                  timeout: float | None = None) -> dict[str, Any]:
     """回答挂起的卡。返回结构与 _send_turn 一致。"""
     cfg = agent_api_settings()
     url = f"{cfg.base_url}/v1/sessions/{session_id}/resume"
@@ -227,7 +249,8 @@ async def _resume(client: httpx.AsyncClient, session_id: str,
                     finished = True
                     break
     except httpx.HTTPError as exc:
-        raise ServiceError(f"resume 请求失败：{exc}", 502) from exc
+        raise ServiceError(
+            f"resume 请求失败：{_describe_http_error(exc, timeout)}", 502) from exc
 
     return {"suspended": bool(suspended), "finished": finished,
             "event_count": events,
@@ -338,6 +361,30 @@ def _messages_from_input(input_data: dict[str, Any]) -> tuple[list[str], dict[st
 
 
 
+MIN_SIM_TIMEOUT = 30.0  # 秒
+
+
+def _effective_timeout(sim_cfg: dict[str, Any], cfg: Any) -> float:
+    """取生效的 httpx 超时，并给小值兜一道底。
+
+    流式响应下 httpx 的 timeout 约束的是「两个数据块之间的最长等待」，
+    而 Agent 做一次工具调用就可能静默十几秒。库里存在 timeout=1 的历史脏配置
+    （2026-11-23 前端一点就报「仿真流式请求失败：」且消息为空，根因就是它），
+    这里把过小的值抬到 MIN_SIM_TIMEOUT 并告警，避免一条脏配置让整批全失败。
+    """
+    raw = sim_cfg.get("timeout") or getattr(cfg, "timeout", None) or 120
+    try:
+        timeout = float(raw)
+    except (TypeError, ValueError):
+        timeout = 120.0
+    if timeout < MIN_SIM_TIMEOUT:
+        fallback = float(getattr(cfg, "timeout", None) or 120)
+        log.warning("流程 timeout=%.0fs 明显过小（Agent 单轮约 30s，流式下该值只约束"
+                    "两 chunk 间隔），按默认值 %.0fs 处理", timeout, fallback)
+        return fallback
+    return timeout
+
+
 async def run_simulation(
     input_data: dict[str, Any],
     simulation_config: dict[str, Any] | None = None,
@@ -367,7 +414,7 @@ async def run_simulation(
 
     policy = str(sim_cfg.get("resume_policy") or "auto").lower()
     max_resume = int(sim_cfg.get("max_resume") or MAX_RESUME_ROUNDS)
-    timeout = float(sim_cfg.get("timeout") or cfg.timeout or 120)
+    timeout = _effective_timeout(sim_cfg, cfg)
     agent_id = str(input_data.get("agent_id") or "")
 
     started = time.perf_counter()
@@ -381,7 +428,7 @@ async def run_simulation(
         for idx, msg in enumerate(messages, start=1):
             # 只在首轮带工作区：模拟「用户上传了一次文件，之后继续改」
             ws = workspace if idx == 1 else None
-            r = await _send_turn(client, sid, msg, ws)
+            r = await _send_turn(client, sid, msg, ws, timeout=timeout)
 
             resume_rounds = 0
             suspend_events: list[dict[str, Any]] = []
@@ -404,7 +451,8 @@ async def run_simulation(
                 })
                 log.info("会话 %s 第 %d 轮挂起(%s)，自动作答第 %d 次",
                          sid, idx, susp["kind"], resume_rounds + 1)
-                r = await _resume(client, sid, db.build_resume_payload(susp))
+                r = await _resume(client, sid, db.build_resume_payload(susp),
+                                  timeout=timeout)
                 resume_rounds += 1
 
             timings.append({"turn": idx, "event_count": r["event_count"],

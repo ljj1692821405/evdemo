@@ -576,6 +576,16 @@ export async function cancelTask(taskId: string): Promise<void> {
   if (!body.ok) throw new Error(body.error || '取消任务失败')
 }
 
+/** 彻底级联删除任务及其关联结果与明细 */
+export async function deleteTask(taskId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/tasks/${taskId}?purge=true`, {
+    method: 'DELETE',
+    headers: scopeHeaders(),
+  })
+  const body = (await res.json()) as ApiResponse
+  if (!body.ok) throw new Error(body.error || '删除任务失败')
+}
+
 // ========== 评测结果 ==========
 
 export interface ResultDTO {

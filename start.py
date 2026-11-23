@@ -64,8 +64,9 @@ def kill_process_on_port(port: int) -> None:
                     pids.add(int(pid))
         for pid in pids:
             try:
-                subprocess.run(f"taskkill /F /PID {pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                log(f"[*] 已释放端口 {port} (PID {pid})", "cyan")
+                # 使用 /T 参数递归杀死子进程树
+                subprocess.run(f"taskkill /F /T /PID {pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log(f"[*] 已释放端口 {port} (PID {pid}) 及子进程树", "cyan")
             except Exception:
                 pass
     except Exception:

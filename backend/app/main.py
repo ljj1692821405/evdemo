@@ -41,14 +41,27 @@ async def lifespan(_: FastAPI):
 
     worker = asyncio.create_task(task_executor_service.start_task_executor())
 
-    # 上次进程退出时可能留有 pending 任务（队列在内存里，重启即丢），
-    # 这里补投一次，避免任务永远停在 pending。
+    # 上次进程退出时可能留有半截任务（内存队列会丢），启动时按三件事收尾：
+    #   1. 租约过期的明细 → 退回 pending（worker 已死）
+    #   2. 久无动静的 running 任务 → 退回 pending（整进程崩了）
+    #   3. 其余 pending 任务 → 重新入队
+    # 顺序不能反：先把状态回滚干净，再补投，否则会把半截任务当正常任务捡起来。
     try:
+        dead_tasks = task_executor_service.reclaim_dead_worker_items()
+        reclaimed_items = task_executor_service.reclaim_stale_items()
+        orphan_tasks = task_executor_service.reclaim_orphan_tasks()
+        reclaimed_tasks = task_executor_service.reclaim_stale_tasks()
+        if dead_tasks or reclaimed_items or orphan_tasks or reclaimed_tasks:
+            log.info("启动回收：死进程遗留任务 %d %s、过期租约明细 %d 条、"
+                     "孤儿任务 %d %s、无明细僵死任务 %d %s",
+                     len(dead_tasks), dead_tasks, reclaimed_items,
+                     len(orphan_tasks), orphan_tasks,
+                     len(reclaimed_tasks), reclaimed_tasks)
         pending = await task_executor_service.requeue_pending_tasks()
         if pending:
             log.info("重启补投 pending 任务 %d 个：%s", len(pending), pending)
-    except Exception as exc:  # noqa: BLE001 补投失败不该阻止服务启动
-        log.warning("补投 pending 任务失败：%s", exc)
+    except Exception as exc:  # noqa: BLE001 回收失败不该阻止服务启动
+        log.warning("启动回收/补投失败：%s", exc)
 
     try:
         yield

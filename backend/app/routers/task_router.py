@@ -122,8 +122,20 @@ async def get_task(task_id: str) -> dict[str, Any]:
 
 
 @router.delete("/{task_id}")
-async def cancel_task(task_id: str, _role: str = rbac.require(rbac.PERM_TASK_WRITE)) -> dict[str, Any]:
-    """取消任务（仅限 pending 状态的任务）。"""
+async def cancel_task(
+    task_id: str,
+    purge: bool = False,
+    _role: str = rbac.require(rbac.PERM_TASK_WRITE),
+) -> dict[str, Any]:
+    """取消或彻底删除任务。
+    
+    - purge=False (默认): 仅限 pending 状态的任务取消
+    - purge=True: 彻底物理级联删除任务、明细与执行结果
+    """
+    if purge:
+        task_executor_service.delete_task(task_id)
+        return ok({"taskId": task_id, "message": "任务及关联结果已彻底删除"})
+
     task = task_executor_service.get_task(task_id)
 
     if not task:

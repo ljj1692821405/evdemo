@@ -30,14 +30,25 @@ def kill_port(port: int) -> None:
                 if pid.isdigit() and pid != "0":
                     pids.add(int(pid))
         for pid in pids:
-            subprocess.run(f"taskkill /F /PID {pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            print(f"[+] 已安全终止端口 {port} 进程 (PID {pid})")
+            # 使用 /T 参数递归杀死进程树（包括父进程及所有 multiprocessing 子进程）
+            subprocess.run(f"taskkill /F /T /PID {pid}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print(f"[+] 已安全终止端口 {port} 进程及其子进程树 (PID {pid})")
     except Exception as e:
         print(f"[!] 释放端口 {port} 遇到错误: {e}")
+
+
+def kill_all_zombie_pythons() -> None:
+    """清理遗留的孤儿子进程（没有父进程或者父进程挂死的多进程 worker）。"""
+    try:
+        cmd = 'powershell "Get-CimInstance Win32_Process -Filter \\"Name=\'python.exe\'\\" | Where-Object { $_.CommandLine -like \'*multiprocessing*\' -or $_.CommandLine -like \'*uvicorn*\' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"'
+        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
     print("正在安全停止 evdemo 相关端口服务...")
     kill_port(8000)
     kill_port(3000)
+    kill_all_zombie_pythons()
     print("[+] 停止完毕。")

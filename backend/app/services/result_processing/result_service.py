@@ -100,8 +100,14 @@ def create_result(
     status: str = "completed",
     latency_ms: int = 0,
     error_message: str = "",
+    case_id: str | None = None,
 ) -> int:
-    """创建结果记录。"""
+    """创建结果记录。
+
+    case_id 是任务明细 eval_task_items 的主键之一。以前只有 input_data 里
+    藏着 case 身份，数据库层挡不住"同一次任务重复写入同一条 case 的结果"；
+    落上这一列后，配 (task_id, case_id) 唯一索引即可幂等。
+    """
     import json
 
     org_id = resolve_org(org_id)
@@ -111,8 +117,14 @@ def create_result(
         INSERT INTO eval_results (
             task_id, flow_id, org_id, product_line_id, agent_id,
             input_data, raw_output, processed_output,
-            status, latency_ms, error_message
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            status, latency_ms, error_message, case_id
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (task_id, case_id) DO UPDATE SET
+            status           = EXCLUDED.status,
+            raw_output       = EXCLUDED.raw_output,
+            processed_output = EXCLUDED.processed_output,
+            latency_ms       = EXCLUDED.latency_ms,
+            error_message    = EXCLUDED.error_message
         RETURNING id
     """
     params = (
@@ -127,6 +139,7 @@ def create_result(
         status,
         latency_ms,
         error_message,
+        case_id,
     )
     
     try:
