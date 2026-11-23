@@ -384,11 +384,24 @@ async def run_simulation(
             r = await _send_turn(client, sid, msg, ws)
 
             resume_rounds = 0
+            suspend_events: list[dict[str, Any]] = []
             while r["suspended"] and policy != "none" and resume_rounds < max_resume:
                 # 挂起参数必须从库读，SSE 里没有 toolCallId
                 susp = await _wait_suspension(sid)
                 if not susp:
                     break
+                # resume 之后库里 emitSkillFile 会变成 state=result，
+                # 「这里曾经挂起过、弹的是什么卡」只有在运行期才抓得到，必须记下来，
+                # 否则 5.1 定向修改 / 5.2 非目标保持 就没有判分依据。
+                suspend_events.append({
+                    "kind": susp["kind"],
+                    "tool_name": susp.get("tool_name"),
+                    "tool_call_id": susp.get("tool_call_id"),
+                    "path": susp.get("path"),
+                    "content_chars": susp.get("content_len"),
+                    "deck_id": susp.get("deck_id"),
+                    "questions": len(susp.get("questions") or []),
+                })
                 log.info("会话 %s 第 %d 轮挂起(%s)，自动作答第 %d 次",
                          sid, idx, susp["kind"], resume_rounds + 1)
                 r = await _resume(client, sid, db.build_resume_payload(susp))
@@ -396,7 +409,8 @@ async def run_simulation(
 
             timings.append({"turn": idx, "event_count": r["event_count"],
                             "latency_ms": r["latency_ms"],
-                            "resume_rounds": resume_rounds})
+                            "resume_rounds": resume_rounds,
+                            "suspend_events": suspend_events})
 
         stable = await _wait_settle(sid)
         traj = await asyncio.to_thread(db.thread_to_sim_traj, sid)
@@ -413,6 +427,7 @@ async def run_simulation(
             "latency_ms": tm.get("latency_ms", 0),
             # —— 本次新增：全部直接来自库，不经 SSE 拼接 ——
             "resume_rounds": tm.get("resume_rounds", 0),
+            "suspend_events": tm.get("suspend_events", []),
             "reasoning": t["reasoning"],
             "action_sequence": t["action_sequence"],
             "file_actions": t["file_actions"],
@@ -428,7 +443,9 @@ async def run_simulation(
         "turns": turns,
         "final_reply": turns[-1]["reply"] if turns else "",
         "total_latency_ms": int((time.perf_counter() - started) * 1000),
-        "trajectory": traj,
+        # 不再把适配器原始轨迹（query/agent_reply 那一套）整体塞进来：
+        # 上面 turns 已经是它的归一化版本，两套一起存等于同一份数据写两遍，
+        # 且下游拿到的 key 会有歧义（reply vs agent_reply）。
         "stable": bool(stable and traj.get("stable")),
         "source": "agent_db",
     }

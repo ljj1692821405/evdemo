@@ -42,18 +42,31 @@ async def submit_task(req: SubmitTaskRequest, _role: str = rbac.require(rbac.PER
         "flow_id": "agent_multi_turn_eval",
         "input_data": [
             {
-                "user_query": "帮我生成一个故事大纲",
-                "initial_workspace": "{}"
+                "case_id": "edit_0001",
+                "user_query": {"turn_1": "把「来源选择」那一节收一下，其他地方一字别碰"},
+                "initial_workspace": {
+                    "skillName": "script-market-review",
+                    "files": [{"path": "SKILL.md", "content": "# 剧本市场对标..."}]
+                }
             },
             {
-                "user_query": "把主角改成女性",
-                "initial_workspace": "{}"
+                "case_id": "intent_0001",
+                "messages": ["字幕区这块不精准。", "就是硬核悬疑审讯那段"]
             }
         ],
         "org_id": "comic_toc",
         "created_by": "admin"
     }
     ```
+
+    输入字段说明（`run_simulation` 按优先级取第一个命中的写法）：
+    - `messages[]`：字符串数组，最直接的逐轮消息
+    - `turns[]`：`[{"query": "..."}]`，可带每轮标签
+    - `user_query`：字符串，或 `{"turn_1": "...", "turn_2": "..."}`
+    - `initial_workspace`：**对象**（勿写成字符串 `"{}"`）。
+      带上它 Agent 才会在覆盖写入前弹确认卡；不带则直接写入，
+      `write_confirm` / `pending_writes` 全空，5.1 / 5.2 维度无法判分。
+    - `turns_gt` / `activated_dimensions` / `tags`：透传给裁判与分桶
     """
     if not req.inputData:
         raise ServiceError("inputData 不能为空", 400)

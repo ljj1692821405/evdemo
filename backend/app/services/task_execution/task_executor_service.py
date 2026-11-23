@@ -156,6 +156,49 @@ async def _get_task_queue() -> asyncio.Queue:
     return _task_queue
 
 
+async def enqueue(task_id: str) -> None:
+    """把任务放进执行队列（供接口层与启动补投共用）。"""
+    queue = await _get_task_queue()
+    await queue.put(task_id)
+
+
+def pending_tasks(limit: int = 20) -> list[dict[str, Any]]:
+    """库里仍处于 pending 的任务（含租户三元组，供补投时恢复上下文）。
+
+    不按当前请求的租户过滤：启动时没有请求上下文，而任务可能属于任意组织；
+    用任务自己那一行里的 org/line/agent 还原，才不会出现「任务不存在」。
+    """
+    try:
+        rows = query(
+            "select task_id, org_id, product_line_id, agent_id "
+            "from eval_tasks where status = 'pending' "
+            "order by created_at desc limit %s", (limit,))
+    except Exception as exc:  # noqa: BLE001 补投失败不影响启动
+        log.warning("查询 pending 任务失败：%s", exc)
+        return []
+    return list(rows)
+
+
+async def requeue_pending_tasks(limit: int = 20) -> list[str]:
+    """把库里 pending 的任务重新投进队列，返回补投的 id 列表。
+
+    进程重启后内存队列会丢，若不补投，任务会永远停在 pending。
+    补投前按任务自身的 org/line/agent 还原租户快照，否则执行时查不到该任务。
+    """
+    ids: list[str] = []
+    for row in pending_tasks(limit):
+        tid = row["task_id"]
+        _task_tenants[tid] = Tenant(
+            org_id=row.get("org_id") or "default",
+            product_line_id=row.get("product_line_id") or "",
+            agent_id=row.get("agent_id") or "",
+        )
+        await enqueue(tid)
+        ids.append(tid)
+        log.info("[任务执行器] 补投 pending 任务 %s", tid)
+    return ids
+
+
 def create_task(
     task_id: str,
     flow_id: str,
@@ -414,25 +457,31 @@ async def start_task_executor() -> None:
     """启动任务执行器（后台协程）。"""
     log.info("[任务执行器] 启动")
     queue = await _get_task_queue()
-    
+
+    def _on_done(task_id: str, fut: asyncio.Task) -> None:
+        """任务结束即摘除登记，避免并发闸门被「已完成但没清理」的记录卡死。"""
+        _running_tasks.pop(task_id, None)
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc:  # execute_single_task 内部已兜底，这里只记日志
+            log.error("[任务执行器] 任务 %s 协程异常：%s", task_id, exc)
+
     while True:
         try:
-            # 控制并发数量
+            # 并发闸门：等待期间也要清理已完成任务，否则一旦有任务挂住就永不释放
             while len(_running_tasks) >= _max_concurrent_tasks:
-                await asyncio.sleep(1)
-            
-            # 从队列获取任务
+                await asyncio.sleep(0.5)
+
             task_id = await queue.get()
-            
-            # 启动异步执行
+
             task = asyncio.create_task(execute_single_task(task_id))
             _running_tasks[task_id] = task
-            
-            # 清理已完成的任务
-            for tid, t in list(_running_tasks.items()):
-                if t.done():
-                    del _running_tasks[tid]
-            
+            task.add_done_callback(lambda f, tid=task_id: _on_done(tid, f))
+
+        except asyncio.CancelledError:
+            log.info("[任务执行器] 收到取消信号，退出")
+            raise
         except Exception as e:
             log.error(f"[任务执行器] 发生错误：{e}")
             await asyncio.sleep(1)

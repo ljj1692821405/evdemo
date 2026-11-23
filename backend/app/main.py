@@ -34,9 +34,31 @@ log = logging.getLogger("eval.backend")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """应用生命周期：关闭时释放 LLM 的 httpx 连接池与信号量。"""
-    yield
-    await llm_service.close_client()
+    """应用生命周期：启动任务执行器；关闭时停协程并释放 LLM 连接池。"""
+    import asyncio
+
+    from .services.task_execution import task_executor_service
+
+    worker = asyncio.create_task(task_executor_service.start_task_executor())
+
+    # 上次进程退出时可能留有 pending 任务（队列在内存里，重启即丢），
+    # 这里补投一次，避免任务永远停在 pending。
+    try:
+        pending = await task_executor_service.requeue_pending_tasks()
+        if pending:
+            log.info("重启补投 pending 任务 %d 个：%s", len(pending), pending)
+    except Exception as exc:  # noqa: BLE001 补投失败不该阻止服务启动
+        log.warning("补投 pending 任务失败：%s", exc)
+
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        await llm_service.close_client()
 
 
 def create_app() -> FastAPI:

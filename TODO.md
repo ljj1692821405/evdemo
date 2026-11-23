@@ -226,6 +226,138 @@
 ---
 
 
+## Phase 5: 基座化前的通路体检（2026-11-20 复盘）
+
+> **结论先行**：LLM **非流式**这一条腿是真解耦的；其余多为「半解耦」或「看起来解耦」。
+> 而基座化真正的短板不在模型层，在**数据从哪来**——核对看板、标注工作台、实验结果三块至今 100% 跑 `lib/mock-data.ts`，
+> PM 在画布上配的模板对看板**没有任何影响**。下面逐条给代码位置，便于后续核对。
+
+### 5.1 通路解耦判定
+
+| # | 通路 | 判定 | 代码证据 | 基座化的差距 |
+|---|---|---|---|---|
+| 1 | LLM 非流式（`chat` / `call_json`） | ✅ **真解耦** | `call_json` 直接转 `_dispatch`（llm_service.py:163）；`chat` 仅转发（:389） | 无 |
+| 2 | LLM 流式 | ⚠️ **半解耦（第二条腿）** | `chat_stream` 自拼 payload、自建 `AsyncClient`（:428/:448），只共享 detect+validate；视频显式 400（:408） | 流式无法表达 gemini-native；接新 provider 要改两处 |
+| 3 | 适配器层 | ❌ **未抽层** | 门判断内嵌 `_dispatch`（:327），Gemini 原生分支与 OpenAI 分支同函数内硬编码（:333-378） | 新增一家 = 改主干函数；无 adapter 注册表，无法按能力自动挑适配器 |
+| 4 | 模型能力表 | ⚠️ **半解耦** | 硬编码 dict（model_capabilities.py:25-74）；未登记 → 静默降级 text（:77-82） | 无 DB 表 / 无版本 / 无管理 UI；与 md 手工同步；降级不告警 |
+| 5 | 输入上限校验 | ❌ **无** | 仅存在于 `模型多模态能力与上限说明.md` | token 数、图片张数/体积、视频时长/帧率全部未进代码 |
+| 6 | 裁判链路 | ✅ **单一入口** | `judge_inputs`（judge_service.py:150）→ `call_json`；`judge_one` 委托（:215） | 批量成本/并发治理未做 |
+| 7 | 仿真 | ✅ **契约级解耦** | `task_executor` 只依赖 `run_simulation` 的返回结构（见换血文档 §三） | 唯一外部依赖是 cookie 凭证 |
+| 8 | 任务 → 后处理 | ✅ **schema 驱动** | `post_processor` 按 `output_schema` 提取字段 | 字段字典本身未落库 |
+| 9 | 实验运行器（真实跑分） | ❌ **不存在** | `create_run` 只 INSERT 一条 `queued`（experiment_service.py:189-228）；无 runner、无后台任务、无 `judge_inputs` 调用；`run_router.py` 源码已不存在（仅 `routers/__pycache__/run_router.cpython-312.pyc` 残留） | 排期 Day3/Day4 未落地，run 永远停在 `queued` |
+| 10 | 前端数据通路 | ❌ **全 mock** | `review-board.tsx:6` 直接 import `mock-data`；标注模板走 `useShared` = SWR + `null` fetcher（shared-store.ts），纯内存，刷新即丢 | 看板 / 标注 / 实验三块都读不到真实结果 |
+
+**一句话**：模型层已经是「一条主干 + 一条明确受限的流式旁路」，够撑一段；但要往基座做，缺的是 **适配器抽象（3）** 和 **能力表数据化（4、5）**——这两件不补，加第三家 provider 时主干函数会继续膨胀。
+
+### 5.2 基座化缺口（按依赖顺序）
+
+**P0｜不做则后面全是 demo**
+- [ ] **实验运行器落地**（排期 Day3）：`snapshot.items × scorer_versions → judge_inputs → judge_results(run_id=…) → run.summary/detail`；异步化 + 并发上限 + 成本统计
+- [ ] **结果通路去 mock**：`GET /api/review/view?run_id=…` 返回渲染 ViewModel，看板不再 import `mock-data`
+- [ ] **人工标注落库**：`eval_annotations`，人机一致率改由 SQL 聚合（替掉 mock 的 `agreementStats`）
+
+**P1｜基座骨架**
+- [ ] **适配器层抽取**：`adapters/{openai,gemini}.py` 实现同一 Protocol（`build_payload / parse / stream`），`_dispatch` 只做 `detect → validate → registry.pick(cap) → adapter.call`；行为不变，纯重构，靠 `model_route_test` 兜底
+- [ ] **流式并入同一套 adapters**（gemini-native 用 `streamGenerateContent`），消除第 2 条旁路
+- [ ] **能力表入库 + 版本 + 管理 UI**：`eval_model_capabilities`，未登记模型改为「显式告警 / 拒绝」而非静默降级 text
+- [ ] **字段字典入库**：`field-dict-store` 目前纯前端，落库后才能成为画布可绑定字段的白名单
+
+**P2｜治理**
+- [ ] 上限校验器（token / 张数 / 体积 / 时长）+ 超限策略（自动转 OSS URL，而非直接 400）
+- [ ] 视频裁判成本与超时治理（单次 3000~4000 token、20~40s）
+
+### 5.3 数据交互专项：PM 拖拽画布 → 核对看板
+
+这件事的价值不在「能拖」，而在**拖完能落到数据上**。目前有三个断点，全在数据链上：
+
+**断点 1：画布产出只活在前端内存**
+`useAnnotationTemplateStore`（annotation-template-store.ts:146）基于 `useShared` = SWR + `null` fetcher（shared-store.ts）→ 没有后端、没有 localStorage，**刷新即丢**；`createTemplate/updateTemplate` 只在内存里改数组，`api-client.ts` 里没有任何模板相关方法。
+
+**断点 2：看板不认模板**
+`review-board.tsx:30` 确实取了 `currentTpl`，但全文件只有 `:163` 把它当 `<select>` 的 value 用；`widgets`、`fieldBinding`、`boundDimensions` **不参与渲染**。真正的渲染仍走 `mock-data` 的 `reviewTurns` / `reviewSchema`（`:6`、`:16-19`）。所以 PM 在设计器里加一张「视频播放器」，看板毫无变化。
+
+**断点 3：人工结论不落地**
+`human` / `notes` 只是 `useState`（`:22-23`），没有保存、没有导出；右侧的人机一致率 `agreementStats` 吃的是 mock（`lib/stats.ts`）。等于人工核对完，关页面就没了。
+
+**建议的契约（四层，从下往上）**
+
+```
+① 字段字典（画布可绑定的白名单）
+   eval_field_dict(logical_name PK, paths JSONB, type, desc, version)
+   → 前端 field-dict-store 改为读接口；画布拖卡片时只能绑字典里存在的逻辑名
+   → 不加这层，PM 能拖出绑 foo_bar 的卡片，跑起来全是空值
+
+② 模板库（append-only 版本，沿用 scorer/capability 的既有纪律）
+   eval_annotation_templates(template_id PK, name, category, layout, widgets JSONB, status draft|published)
+   eval_annotation_template_versions(UNIQUE(template_id, version))
+   → 草稿不落库、发布 append-only、重复发布 409
+
+③ 渲染 ViewModel（关键：模板在服务端"实例化"，前端只渲染）
+   GET /api/review/view?run_id=&template_id=&template_version=
+   → { template:{layout, widgets},
+       rows:[{ case_id, turn,
+               cells:[{ widget_id, field, value, type,
+                        judgment:{dim, ai_verdict, human_verdict} }] }] }
+   → 好处：模板升级不影响历史结论；同一 run + 同一 tpl_version 可完整复现；前端不再碰字段解析
+
+④ 标注回写（幂等 upsert）
+   eval_annotations(run_id, case_id, turn, dim_key, template_version,
+                    human_verdict, note, annotator, created_at)
+   UNIQUE(run_id, case_id, turn, dim_key)
+   → 人机一致率 = SQL 聚合，直接替掉 mock 的 agreementStats
+```
+
+**不用从零设计**：`适配业务参考/` 里已有可跑通的参考实现——
+`02_本地自动化流水线/04_build_review_html.py` 就是「sim_traj + 评分结果 → case 卡片」的渲染器
+（`build_cards / build_case / build_judge_trace / build_workspace_diff`），
+`03_evaluator/review_template.html` 是它的视觉模板。第 ③ 层的 ViewModel 结构可以直接照它抽。
+
+**三个需要你拍板的点（会改表结构，越早定越省事）**
+
+1. **模板绑定粒度**：绑到 `experiment`（run 继承并冻结版本）／绑到 `run`／绑到 `agent`/产品线？
+   我倾向 **experiment 挂 `template_ref`，run 冻结 `template_version`**——与现有 `scorerRefs` 的冻结语义一致。
+2. **字段绑定存"逻辑名"还是"取值路径"**：现在 widget 存的是 `user_query` 这类逻辑名，靠 `fieldDict.paths` 解析。
+   建议**保持逻辑名**，路径解析放服务端，前端永远不碰 JSONPath。
+3. **人工判定要不要双人复核/仲裁**：你说"人工标注太怎么"——如果痛点是**结论不可信**，那缺的不是画布而是
+   **标注者身份 + 冲突仲裁 + 抽检比例**；这三样都要进表结构，不能事后补。
+
+### 5.4 排期建议
+
+**Week 1（P0：先让数据是真的，约 5 人日）**
+
+| 天 | 任务 | 产出 / 验收 |
+|---|---|---|
+| D1-2 | 实验运行器：`snapshot × scorer_version → judge_inputs → judge_results(run_id)` + `run.summary` 聚合 + 后台异步 | 冒烟：2 case × 1 turn × 2 评分器 = 4 条 judge_results；run 从 `queued → completed` |
+| D3 | `GET /api/review/view` ViewModel + 看板换源（去 `mock-data`） | 看板能显示真实 run；`npm run build` 通过 |
+| D4 | `eval_annotations` + 落库 + 一致率 SQL 聚合 | 标一轮刷新后还在；一致率与手算一致 |
+| D5 | 端到端联调 + CI 加 `experiment_runner_smoke` | CI 全绿 |
+
+**Week 2（P1：基座骨架，约 5 人日）**
+
+| 天 | 任务 | 备注 |
+|---|---|---|
+| D6 | 适配器层抽取（纯重构，行为不变） | `model_route_test` 7 组必须保持全绿；这是"重构有没有走样"的唯一证据 |
+| D7 | 流式并入 adapters（含 gemini-native `streamGenerateContent`） | 顺手解掉"流式看不到视频"这个已知限制 |
+| D8-9 | 能力表入库 + 版本 + 管理 UI | 未登记模型改显式告警；`/api/llm/models` 已能标注 `registered`，UI 可直接用 |
+| D10 | 字段字典入库 | 画布白名单接上 |
+
+**Week 3（P2：治理，可并行）**
+上限校验器 + 超限转 OSS 策略；视频裁判成本/并发/超时。
+
+### 5.5 文档与代码不一致（2026-11-20 复核，建议同步修正）
+
+- `平台当前支持能力.md` 更新日志（v0.3.0）称「新增 `run_service` + `run_router`」「`create_run` → 后台异步执行 → 更新 status」——
+  **源码中无 runner**，`run_router.py` 已不存在（仅 `.pyc` 残留），`create_run` 只 INSERT `queued`。该段应退回「未实现」。
+- 同文「待办」里 `[x] 实验运行器：接 judge_service.judge_inputs 做真实批量跑分` —— **未落地**，应为 `[ ]`。
+- 同文提到 `_mock_judge` 返回固定 8.5 —— 源码已无此函数（若曾存在则已随 runner 一并移除）。
+- `TODO.md` 本表「CI/CD 0%」—— 实际 `.github/workflows/ci.yml` 已跑 4 套测试（2026-11-20 生效）。
+- `03_probe_model_capabilities.py` —— TODO.md:158 / :217 两处引用的探针脚本**全库不存在**，
+  导致 `模型多模态能力与上限说明.md` 里的数值无法复现、`image-limits/video-limits/text-limits` 也无法补测。
+  建议：要么从个人目录取回入库，要么在文档里标注「一次性脚本，未留存」。
+- `TODO.md:156` 写「验证脚本在 `test_data/仿真接口测试/制片模式Agent/`」—— **该目录不存在**
+  （`test_data/` 现仅有 3 个手拍素材）。真正在库的是 `适配业务参考/`（44 个文件，含 `01_data_demo` 黄金 case、
+  `03_evaluator/judges` 参考裁判、`prompts/*.md` 评分标准、`05_eval_results` 样例评分结果）。
+
 ## 进度跟踪
 
 | 功能块 | 完成度 | 最后更新 |
@@ -246,12 +378,17 @@
 | 前端流程管理（接真实接口） | 0% | - |
 | 前端任务提交（接真实接口） | 0% | - |
 | 前端结果展示（接真实接口） | 0% | - |
-| CI/CD | 0% | - |
+| CI/CD | 80% | 2026-11-20（ci.yml 跑 4 套测试） |
 | **Phase 4: 多模态能力验证（脚本实测）** | **100%** | **2026-11-20** |
-| Phase 4: 模型能力注册表（注册对+查表） | 0% | - |
-| Phase 4: 统一适配器架构（openai/gemini） | 0% | - |
-| Phase 4: 多模态输入上限文档 | 0% | - |
-| Phase 4: 多模态裁判工程化 | 0% | - |
+| Phase 4: 模型能力注册表（注册对+查表） | 60% | 2026-11-20（常量表已就位，未入库/无版本/无UI） |
+| Phase 4: 统一适配器架构（openai/gemini） | 40% | 2026-11-20（两门分支已通，未抽 adapter 层；流式未并入） |
+| Phase 4: 多模态输入上限文档 | 100% | 2026-11-20（`模型多模态能力与上限说明.md`） |
+| Phase 4: 多模态裁判工程化 | 40% | 2026-11-20（`judge_inputs` 支持图文；视频走原生门已验；批量/成本未做） |
+| **Phase 5: 基座化通路体检** | **30%** | **2026-11-20（仅评估，未动架构）** |
+| Phase 5: 实验运行器（真实跑分） | 0% | 2026-11-20 复核（此前文档误标 ✅） |
+| Phase 5: 看板/标注去 mock（ViewModel + 落库） | 0% | - |
+| Phase 5: 适配器层抽取 + 流式并入 | 0% | - |
+| Phase 5: 能力表/字段字典入库 | 0% | - |
 
 ---
 

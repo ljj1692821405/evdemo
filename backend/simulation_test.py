@@ -299,15 +299,60 @@ def test_post_process() -> None:
 
     traj = {
         "session_id": "s1",
-        "turns": [{"turn": 1, "reply": "r1"}, {"turn": 2, "reply": "r2"}],
+        "turns": [{"turn": 1, "reply": "r1",
+                   "action_sequence": ["getEditingSkill"],
+                   "file_actions": [{"path": "SKILL.md", "op": "upsert",
+                                     "content": "x" * 10}],
+                   "write_confirm": {"affectedPaths": ["SKILL.md"]},
+                   "interactive_cards": [{"deckId": "d1"}],
+                   "reasoning": "think", "errors": []},
+                  {"turn": 2, "reply": "r2",
+                   "action_sequence": ["emitSkillFile"],
+                   "file_actions": [], "write_confirm": None,
+                   "interactive_cards": [], "reasoning": "", "errors": ["boom"]}],
         "final_reply": "r2",
         "total_latency_ms": 500,
+        "source": "agent_db",
+        "stable": True,
     }
 
     # 无 schema → 默认摘要
     summary = pp.post_process(traj, None)
     check(summary["final_reply"] == "r2", "默认摘要含 final_reply")
     check(summary["turn_count"] == 2, "默认摘要含 turn_count")
+    check(summary["session_id"] == "s1", "默认摘要含 session_id（溯源）")
+    check(summary["source"] == "agent_db", "默认摘要含 source")
+    check(summary["stable"] is True, "默认摘要含 stable")
+    check(summary["action_sequence"] == ["getEditingSkill", "emitSkillFile"],
+          "默认摘要聚合全部工具调用", f"-> {summary['action_sequence']}")
+    check(summary["files"] == [{"path": "SKILL.md", "op": "upsert", "chars": 10}],
+          "默认摘要含文件索引（只记字符数，不复制正文）")
+    check(summary["write_confirms"] == [{"turn": 1, "paths": ["SKILL.md"]}],
+          "默认摘要含写入确认记录")
+    check(summary["card_count"] == 1, "默认摘要统计卡片数")
+    check(summary["reasoning_chars"] == 5, "默认摘要统计思维链长度")
+    check(summary["error_count"] == 1, "默认摘要统计错误数")
+    check(summary["turns"][0]["actions"] == ["getEditingSkill"], "逐轮 actions")
+    check(summary["turns"][0]["has_write_confirm"] is True, "逐轮 write_confirm 标记")
+    check("content" not in str(summary.get("files")), "摘要里不出现文件正文")
+
+    # resume 之后库里 state 变成 result，write_confirm 为空；
+    # 只有运行期记录的 suspend_events 能证明"曾经弹过确认卡"
+    traj2 = {
+        "session_id": "s2",
+        "turns": [{"turn": 1, "reply": "ok", "file_actions": [],
+                   "write_confirm": None, "suspend_events": [
+                       {"kind": "overwrite", "path": "SKILL.md",
+                        "tool_call_id": "t1", "content_chars": 100}]}],
+        "final_reply": "ok", "source": "agent_db", "stable": True,
+    }
+    s2 = pp.post_process(traj2, None)
+    check(s2["write_confirms"] == [{"turn": 1, "paths": ["SKILL.md"],
+                                    "answered": True}],
+          "suspend_events 能补回「确认卡曾被作答」的证据",
+          f"-> {s2['write_confirms']}")
+    check(s2["turns"][0]["has_write_confirm"] is True,
+          "逐轮 has_write_confirm 也认得 suspend_events")
 
     # 带 schema → 精确提取
     schema = {

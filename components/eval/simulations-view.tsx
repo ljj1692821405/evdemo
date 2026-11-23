@@ -101,13 +101,22 @@ export function SimulationsView() {
       })
     }
 
-    // 把数据集里的 case 转成后端 input_data：每条一个 user_query（多轮用 messages）
+    // 把数据集里的 case 转成后端 input_data。
+    //
+    // initial_workspace 必须带上：Agent 只有在判断"我在改用户既有文件"时才会弹
+    // 写入确认卡（emitSkillFile 挂起）；不带就会直接写入，5.1 定向修改 / 5.2 非目标
+    // 保持这两个维度就失去了判定依据（write_confirm / pending_writes 全空）。
+    // turns_gt / activated_dimensions 供裁判与维度归因使用，同样不能丢。
     const inputData = cases
       .filter((c) => c.datasetId === ds.id)
       .map((c) => ({
         case_id: c.id,
         user_query: c.query[0] ?? '',
         messages: c.query,
+        initial_workspace: (c.raw?.initial_workspace as Record<string, unknown> | undefined) ?? null,
+        turns_gt: c.raw?.turns_gt ?? null,
+        activated_dimensions: (c.raw?.activated_dimensions as string[] | undefined) ?? [],
+        tags: (c.raw?.tags as string[] | undefined) ?? [],
       }))
     if (inputData.length === 0) return
 
