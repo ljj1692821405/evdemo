@@ -1,26 +1,19 @@
 'use client'
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Lock,
   Upload,
   GitBranch,
   Check,
-  ShieldCheck,
   Plus,
   X,
-  Braces,
-  FlaskConical,
-  Download,
   Cpu,
   Trash2,
   AlertCircle,
   Eye,
   FileText,
-  Sparkles,
   Play,
-  RotateCcw,
-  Sliders,
   CheckCircle2,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -28,15 +21,30 @@ import { scorers as initialScorers, type Scorer, type Dimension } from '@/lib/mo
 import { goldenCases } from '@/lib/golden-seed'
 import { useDimensions, useFieldDict, useScorers } from '@/lib/field-dict-store'
 import { useScope } from '@/lib/tenant-store'
-import { useAgentTools } from '@/lib/capability-store'
 import { Panel, Tag, Mono, Th, Td, Btn } from './primitives'
-import { PromptEditor, defaultPrompt, referencedVars, judgeModels } from './prompt-editor'
-import { TrialLab } from './trial-lab'
+import { PromptEditor, defaultPrompt, judgeModels } from './prompt-editor'
 import { CapabilityImportModal } from './capability-import-modal'
 import { ScorerVersionHistory, configToScorerPatch } from './scorer-version-history'
 import { useCapabilityRegistry } from '@/lib/eval-capability-store'
+import type { LintReport } from '@/lib/api-client'
 
 type Trial = 'idle' | 'running' | 'passed'
+
+/** 读本地文件为 base64 data URL（dry-run 上传图片/视频素材用，平台统一 base64 口径）。 */
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader()
+    r.onload = () => resolve(String(r.result))
+    r.onerror = () => reject(r.error || new Error('读取文件失败'))
+    r.readAsDataURL(file)
+  })
+}
+
+/** 字段类型 → 模态：image/video/audio 直通，其余按 text。 */
+function modalityOfType(type?: string): 'text' | 'image' | 'video' | 'audio' {
+  return type === 'image' || type === 'video' || type === 'audio' ? type : 'text'
+}
+
 
 const implLabel = { llm_judge: 'LLM 裁判', script: '脚本', hybrid: '混合' }
 
@@ -79,22 +87,92 @@ export function ScorersView({ initialImportCapId }: { initialImportCapId?: strin
 function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
   const { capabilities } = useCapabilityRegistry()
   const { agent } = useScope()
-  const { tools } = useAgentTools(agent?.id)
   const agentBackground = agent?.background ?? ''
   const [dims, setDims] = useDimensions()
   const [list, setList] = useScorers()
   const dict = useFieldDict()
-  const [sel, setSel] = useState(list[0]?.id || initialScorers[0].id)
-  const [selectedDimKey, setSelectedDimKey] = useState(list[0]?.outputs[0] || initialScorers[0].outputs[0])
+  const [sel, setSel] = useState(list[0]?.id || initialScorers[0]?.id || '')
+  const [selectedDimKey, setSelectedDimKey] = useState(list[0]?.outputs[0] || initialScorers[0]?.outputs?.[0] || '')
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null)
   const [trial, setTrial] = useState<Record<string, Trial>>({})
   const [importModalOpen, setImportModalOpen] = useState(!!initialImportCapId)
   const [showFullPromptPreview, setShowFullPromptPreview] = useState(false)
 
-  // 调试台状态（快速单条模式 vs 详细门禁试跑模式）
-  const [debugMode, setDebugMode] = useState<'quick' | 'detailed'>('quick')
+  // 预设评分器一律从后端拉取（/api/scorers + 每个 scorer 的最新版本 config）。
+  // 前端内存里只剩草稿，后端才有「已发布」的权威列表。
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const { listScorers, getScorerVersion } = await import('@/lib/api-client')
+        const summaries = await listScorers()
+        if (cancelled || summaries.length === 0) return
+        const full = await Promise.all(
+          summaries.map((s) => getScorerVersion(s.scorerId, s.version).catch(() => null)),
+        )
+        const mapped: Scorer[] = full
+          .filter((v): v is NonNullable<typeof v> => Boolean(v))
+          .map((v) => {
+            const cfg = (v.config || {}) as Record<string, any>
+            // 兼容旧 snake_case 快照：早期后端写入的是 selected_fields / user_prompt_template / modelName。
+            // 未来统一成 camelCase 后这两套 fallback 可以删掉，但会丢旧版本 restore。
+            return {
+              id: v.scorerId,
+              name: v.name || v.scorerId,
+              outputs: cfg.outputs ?? cfg.outputFields ?? [],
+              implType: (cfg.implType ?? cfg.impl_type ?? 'llm_judge') as Scorer['implType'],
+              inputFields: cfg.inputFields ?? cfg.selected_fields ?? [],
+              fixedInputs: cfg.fixedInputs ?? [],
+              promptVersion: v.promptVersion || undefined,
+              judgeModel: cfg.judgeModel ?? cfg.modelName ?? cfg.model ?? undefined,
+              promptTemplate: cfg.promptTemplate ?? cfg.user_prompt_template ?? undefined,
+              background: cfg.background ?? cfg.system_prompt ?? undefined,
+              scriptId: cfg.scriptId ?? cfg.script_id ?? undefined,
+              evidenceScript: cfg.evidenceScript || undefined,
+              status: 'published' as const,
+              version: v.version,
+              createdBy: v.createdBy || 'seed',
+              referenceCapabilityId:
+                v.capabilityId || cfg.referenceCapabilityId || cfg.capabilityRef?.id || undefined,
+            }
+          })
+        if (cancelled || mapped.length === 0) return
+        // 后端列表只覆盖"已发布"的部分；本地草稿（未发布/正在编辑）必须保留，
+        // 否则刷新后草稿会被后端结果清掉（localStorage 持久化就白做了）。
+        setList((prev) => {
+          const drafts = prev.filter((x) => x.status === 'draft')
+          const draftIds = new Set(drafts.map((d) => d.id))
+          return [...drafts, ...mapped.filter((m) => !draftIds.has(m.id))]
+        })
+      } catch {
+        // 后端不可用：保持内存草稿
+      }
+    })()
+    return () => { cancelled = true }
+  }, [setList])
+
+  // 列表变化（新增/发布/切换 agent）时收敛选中项，避免详情区拿到 undefined
+  useEffect(() => {
+    if (list.length === 0) return
+    setSel((cur) => (list.some((x) => x.id === cur) ? cur : list[0].id))
+    setSelectedDimKey((cur) =>
+      list.some((x) => x.outputs.includes(cur)) ? cur : list[0].outputs[0] ?? '',
+    )
+  }, [list])
+
+  // 发布前校验（后端 /api/scorers/{id}/lint，只读）
+  const [lint, setLint] = useState<LintReport | null>(null)
+  const [lintLoading, setLintLoading] = useState(false)
+  // lint 服务挂了（网络 / 后端 500）时标出来：此时按钮不能回落到"看起来能发布"，
+  // 否则 PM 就会在 lint 服务暂挂的 5 分钟里发出一批没校验过的配置。
+  const [lintUnavailable, setLintUnavailable] = useState(false)
+
   const [testCaseId, setTestCaseId] = useState<string>(goldenCases[0]?.id || '')
+  // 待评回复：留空时用参考答案代替（只够验证可跑通，测不出负样本）。
+  const [replyOverride, setReplyOverride] = useState('')
   const [isDebugging, setIsDebugging] = useState(false)
+  // dry-run 手工上传的媒体素材：字段名 → base64 data URL（image/video/audio 字段用）
+  const [mediaInputs, setMediaInputs] = useState<Record<string, { modality: 'image' | 'video' | 'audio'; value: string; fileName: string }>>({})
   const [debugResult, setDebugResult] = useState<{
     score: number
     pass: boolean
@@ -107,6 +185,11 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
 
   const s = list.find((x) => x.id === sel) || list[0]
   const currentDim = dims.find((d) => d.key === selectedDimKey)
+  // 当前评分器绑定能力声明的媒体字段（image/video/audio）：dry-run 时需手工上传素材
+  const boundCap = capabilities.find((c) => c.id === s?.referenceCapabilityId)
+  const mediaFields = (boundCap?.inputSchema || [])
+    .filter((f) => (s?.inputFields || []).includes(f.name) && modalityOfType(f.type) !== 'text')
+    .map((f) => ({ name: f.name, label: f.label, modality: modalityOfType(f.type) as 'image' | 'video' | 'audio' }))
   const locked = s?.status === 'published'
   const t = trial[s?.id || ''] ?? 'idle'
   const [adding, setAdding] = useState(false)
@@ -147,8 +230,8 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
         .flatMap((g) => g.points)
         .filter(Boolean)
         .join('\n')
-      // 调试台没有真实 Agent 回复，用参考答案自测：验证评分器在「回复正确」时能否判 pass
-      const agentReply = groundTruth || userQuery
+      // 待评回复：优先用手填的真实回复；留空才用参考答案自测
+      const agentReply = replyOverride.trim() || groundTruth || userQuery
 
       // 当前评分器的评分标准口径
       const rubric =
@@ -156,13 +239,36 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
           ? `# 评分准绳（1~5 分量表）\n5分: ${currentCriteria.score5}\n4分: ${currentCriteria.score4}\n3分: ${currentCriteria.score3}\n2分: ${currentCriteria.score2}\n1分: ${currentCriteria.score1}`
           : currentBinaryText
 
-      const res = await judgeDryRun({
-        userQuery,
-        groundTruth,
-        agentReply,
-        rubric,
-        dimension: selectedDimKey,
-      })
+      const res = await judgeDryRun(
+        mediaFields.length > 0
+          ? {
+              // 含媒体字段：走通用 inputs 通道，文本三槽 + 已上传的图片/视频素材一起传，
+              // 后端按 modality 组装 image_url/video_url 块并路由到支持该模态的模型。
+              inputs: [
+                { name: '任务要求', modality: 'text' as const, value: userQuery },
+                { name: '参考答案', modality: 'text' as const, value: groundTruth },
+                { name: '待评回复', modality: 'text' as const, value: agentReply },
+                ...mediaFields
+                  .filter((f) => mediaInputs[f.name]?.value)
+                  .map((f) => ({
+                    name: f.label || f.name,
+                    modality: f.modality,
+                    value: mediaInputs[f.name].value,
+                  })),
+              ],
+              rubric,
+              model: s?.judgeModel || undefined,
+              dimension: selectedDimKey,
+            }
+          : {
+              userQuery,
+              groundTruth,
+              agentReply,
+              rubric,
+              model: s?.judgeModel || undefined,
+              dimension: selectedDimKey,
+            },
+      )
 
       setDebugResult({
         score: res.score,
@@ -172,6 +278,9 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
         latencyMs: res.latencyMs,
         timestamp: '刚刚',
       })
+      // 试跑真的跑通（后端返回了判定）才算过了发布门禁。
+      // 注意这不等于"判定一定正确"——只证明配置能跑、模型能调、输出能解析。
+      if (s) setTrial((m) => ({ ...m, [s.id]: 'passed' }))
     } catch (err: any) {
       setDebugResult({
         score: 0,
@@ -190,7 +299,6 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
   const usesPrompt = s ? s.implType !== 'script' : false
   const template = s?.promptTemplate ?? (s ? defaultPrompt(s.inputFields) : '')
   const background = s?.background ?? ''
-  const refs = usesPrompt ? referencedVars(template) : []
   const keyTaken = dims.some((d) => d.key === draft.key.trim())
   const canAdd = draft.key.trim() && draft.name.trim() && !keyTaken
 
@@ -240,46 +348,120 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
     setAdding(false)
   }
 
-  const update = (patch: Partial<Scorer>) => setList((l) => l.map((x) => (x.id === s.id ? { ...x, ...patch } : x)))
+  // 任何「影响判定结果」的配置改动，都会让上一次试跑失效 → 重置发布门禁。
+  // 只改名字/状态不重置；否则改完 prompt 还能拿旧试跑结果去发布。
+  const update = (patch: Partial<Scorer>) => {
+    setList((l) => l.map((x) => (x.id === s.id ? { ...x, ...patch } : x)))
+    if (
+      s &&
+      ['promptTemplate', 'inputFields', 'judgeModel', 'background', 'implType', 'scriptId', 'fixedInputs', 'outputs'].some(
+        (k) => k in patch,
+      )
+    ) {
+      setTrial((m) => ({ ...m, [s.id]: 'idle' }))
+    }
+  }
 
-  // 发布评分器：先把当前草稿固化到后端版本表（不可变、append-only），成功后本地置 published。
-  // 后端不可用时降级为纯前端发布，不阻断个人开发联调。
+  // 发布配置：与后端 lint/运行器共用同一份 config（camelCase 由后端归一化）
+  const scorerConfigOf = (x: Scorer): Record<string, any> => ({
+    name: x.name,
+    implType: x.implType,
+    inputFields: x.inputFields,
+    fixedInputs: x.fixedInputs ?? [],
+    outputs: x.outputs,
+    promptTemplate: x.promptTemplate ?? '',
+    background: x.background ?? '',
+    judgeModel: x.judgeModel || judgeModels[0],
+    scriptId: x.scriptId ?? '',
+    evidenceScript: x.evidenceScript ?? '',
+    referenceCapabilityId: x.referenceCapabilityId ?? '',
+  })
+
+  // 草稿变化 → debounce 调一次 lint，错误直接显示在「发布检查」里。
+  // 用 JSON 串做依赖，避免数组/对象引用变化导致无限请求。
+  const lintKey = s
+    ? JSON.stringify({
+        id: s.id,
+        fields: s.inputFields,
+        fixed: s.fixedInputs ?? [],
+        outputs: s.outputs,
+        template: s.promptTemplate ?? '',
+        background: s.background ?? '',
+        model: s.judgeModel ?? '',
+        implType: s.implType,
+        scriptId: s.scriptId ?? '',
+        cap: s.referenceCapabilityId ?? '',
+      })
+    : ''
+  useEffect(() => {
+    if (!s) {
+      setLint(null)
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      setLintLoading(true)
+      try {
+        const { lintScorer } = await import('@/lib/api-client')
+        const report = await lintScorer(s.id, {
+          config: scorerConfigOf(s),
+          capabilityId: s.referenceCapabilityId ?? '',
+        })
+        if (!cancelled) {
+          setLint(report)
+          setLintUnavailable(false)
+        }
+      } catch {
+        // 后端 lint 服务不可用：不展示上一次的旧结果（可能已过时），
+        // 同时打开「不可用」标志让发布按钮保守禁用。
+        if (!cancelled) {
+          setLint(null)
+          setLintUnavailable(true)
+        }
+      } finally {
+        if (!cancelled) setLintLoading(false)
+      }
+    }, 350)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lintKey])
+
+  // 发布评分器：先过 lint，再固化到后端版本表（append-only）。
+  // 失败不再"本地发布"——那会让 UI 显示 published 而实验根本解析不到。
   const [publishing, setPublishing] = useState(false)
   const [publishMsg, setPublishMsg] = useState<string | null>(null)
   const handlePublish = async () => {
     if (!s) return
+    if (lint && !lint.ok) {
+      setPublishMsg(`配置校验未通过：${lint.errors.map((e) => e.message).join('；')}`)
+      return
+    }
     setPublishing(true)
     setPublishMsg(null)
     try {
       const { publishScorerVersion } = await import('@/lib/api-client')
-      const config: Record<string, any> = {
-        name: s.name,
-        implType: s.implType,
-        inputFields: s.inputFields,
-        outputs: s.outputs,
-        promptTemplate: s.promptTemplate ?? '',
-        background: s.background ?? '',
-        judgeModel: s.judgeModel ?? '',
-        scriptId: s.scriptId ?? '',
-        evidenceScript: s.evidenceScript ?? '',
-        referenceCapabilityId: s.referenceCapabilityId ?? '',
-      }
       const published = await publishScorerVersion({
         scorerId: s.id,
-        config,
+        config: scorerConfigOf(s),
         version: s.version,
         name: s.name,
         capabilityId: s.referenceCapabilityId ?? '',
         promptVersion: s.promptVersion ?? '',
-        trialPassed: true, // 走到这里前端已要求 trial==='passed'
+        trialPassed: true, // 按钮已要求 trial==='passed'
         createdBy: s.createdBy || s.author || '当前用户',
       })
       update({ status: 'published', version: published.version })
       setPublishMsg(`已发布 v${published.version}（已入库）`)
     } catch (err: any) {
-      // 后端不可用或版本冲突：降级为本地发布，提示用户
-      update({ status: 'published' })
-      setPublishMsg(`本地已发布（后端未入库：${err?.message || String(err)}）`)
+      const details = Array.isArray(err?.details) ? err.details : []
+      setPublishMsg(
+        details.length
+          ? `发布被拦截：${details.map((d: any) => d.message).join('；')}`
+          : `发布失败：${err?.message || String(err)}`,
+      )
     } finally {
       setPublishing(false)
     }
@@ -331,11 +513,6 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
       promptTemplate: nextTemplate,
     })
   }
-  const tokens = s ? s.inputFields.reduce((sum, f) => sum + (dict.find(f)?.avgTokens ?? 0), 0) : 0
-  const missingFields = s ? s.inputFields.filter((f) => !dict.names.includes(f)) : []
-
-  const [lab, setLab] = useState(false)
-
   const selectDimension = (dimKey: string) => {
     const target = list.find((item) => item.outputs.includes(dimKey))
     setSelectedDimKey(dimKey)
@@ -377,22 +554,6 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
     } else if (newDims.length > 0) {
       setSelectedDimKey(newDims[0].key)
     }
-  }
-
-  if (lab && s) {
-    return (
-      <TrialLab
-        scorer={s}
-        template={template}
-        background={background}
-        agentBackground={agentBackground}
-        tools={tools}
-        onClose={() => setLab(false)}
-        onChange={update}
-        onPublish={() => update({ status: 'published' })}
-        onPassed={() => setTrial((m) => ({ ...m, [s.id]: 'passed' }))}
-      />
-    )
   }
 
   return (
@@ -770,42 +931,21 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
                     <Field label="评分器调试台">
                       <div className="flex flex-col gap-2.5 rounded-xl border border-primary/30 bg-primary/5 p-3.5">
                         <div className="flex items-center justify-between border-b border-primary/20 pb-2">
-                          <div className="flex items-center gap-1 rounded-md border border-input bg-card p-0.5 text-xs">
-                            <button
-                              type="button"
-                              onClick={() => setDebugMode('quick')}
-                              className={cn(
-                                'flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold transition-colors',
-                                debugMode === 'quick'
-                                  ? 'bg-primary text-primary-foreground shadow-2xs'
-                                  : 'text-muted-foreground hover:text-foreground',
-                              )}
-                            >
-                              <Play className="size-3" />
-                              快速单条模式
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDebugMode('detailed')}
-                              className={cn(
-                                'flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold transition-colors',
-                                debugMode === 'detailed'
-                                  ? 'bg-primary text-primary-foreground shadow-2xs'
-                                  : 'text-muted-foreground hover:text-foreground',
-                              )}
-                            >
-                              <FlaskConical className="size-3" />
-                              详细试跑模式
-                            </button>
+                          <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                            <Play className="size-3" aria-hidden="true" />
+                            单条试跑
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Tag tone={lint ? (lint.ok ? 'pass' : 'fail') : 'neutral'} className="font-mono text-[10px]">
+                              配置校验 {lint ? (lint.ok ? '通过' : `${lint.summary.errors} 项错误`) : '未检查'}
+                            </Tag>
+                            <Tag tone={t === 'passed' ? 'pass' : 'neutral'} className="font-mono text-[10px]">
+                              {t === 'passed' ? '试跑已通过' : '未试跑'}
+                            </Tag>
                           </div>
-
-                          <Tag tone={t === 'passed' ? 'pass' : 'neutral'} className="font-mono text-[10px]">
-                            {t === 'passed' ? '门禁校验通过 ✓' : '未完成门禁'}
-                          </Tag>
                         </div>
 
-                        {debugMode === 'quick' ? (
-                          <div className="flex flex-col gap-2.5">
+                        <div className="flex flex-col gap-2.5">
                             <div className="flex items-center gap-2">
                               <span className="text-xs font-medium text-muted-foreground shrink-0">Case:</span>
                               <select
@@ -834,6 +974,81 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
                                 {isDebugging ? '试跑中...' : '运行试跑'}
                               </Btn>
                             </div>
+
+                            <label className="flex flex-col gap-1">
+                              <span className="flex items-center justify-between text-[10px] text-muted-foreground">
+                                <span>待评回复</span>
+                                <span>留空则用参考答案自测（只能验证「能判 pass」，测不出「会判 fail」）</span>
+                              </span>
+                              <textarea
+                                value={replyOverride}
+                                onChange={(e) => setReplyOverride(e.target.value)}
+                                rows={2}
+                                placeholder="粘贴一段真实的 Agent 回复，用来验证这条评分器能否识别失败样本…"
+                                className="w-full resize-y rounded border border-input bg-background p-2 text-xs leading-relaxed font-mono"
+                              />
+                            </label>
+
+                            {mediaFields.length > 0 && (
+                              <div className="flex flex-col gap-2 rounded-lg border border-dashed border-primary/40 bg-card p-2.5">
+                                {mediaFields.map((f) => {
+                                  const picked = mediaInputs[f.name]
+                                  return (
+                                    <div key={f.name} className="flex items-center gap-2">
+                                      <span className="flex items-center gap-1 text-xs font-medium text-foreground shrink-0">
+                                        {f.modality === 'video' ? <Play className="size-3" /> : <FileText className="size-3" />}
+                                        {f.label || f.name}
+                                      </span>
+                                      <label className="flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md border border-input bg-background px-2 text-xs text-muted-foreground hover:border-primary/50">
+                                        <Upload className="size-3.5 shrink-0" />
+                                        <span className="truncate">{picked?.fileName || `选择${f.modality === 'video' ? '视频' : f.modality === 'audio' ? '音频' : '图片'}文件`}</span>
+                                        <input
+                                          type="file"
+                                          accept={`${f.modality}/*`}
+                                          className="hidden"
+                                          onChange={async (e) => {
+                                            const file = e.target.files?.[0]
+                                            if (!file) return
+                                            if (file.size > 15 * 1024 * 1024) {
+                                              setDebugResult({
+                                                score: 0,
+                                                pass: false,
+                                                evidence: `素材「${file.name}」超过 15MB，base64 内联会撑爆请求体，请压缩或改用更短的片段。`,
+                                                latencyMs: 0,
+                                                timestamp: '刚刚',
+                                                error: '素材过大',
+                                              })
+                                              return
+                                            }
+                                            const dataUrl = await fileToDataUrl(file)
+                                            setMediaInputs((prev) => ({
+                                              ...prev,
+                                              [f.name]: { modality: f.modality, value: dataUrl, fileName: file.name },
+                                            }))
+                                            setDebugResult(null)
+                                          }}
+                                        />
+                                      </label>
+                                      {picked?.value && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMediaInputs((prev) => {
+                                              const next = { ...prev }
+                                              delete next[f.name]
+                                              return next
+                                            })
+                                          }
+                                          className="flex size-7 shrink-0 items-center justify-center rounded border border-input text-muted-foreground hover:border-fail/50 hover:text-fail"
+                                        >
+                                          <X className="size-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
 
                             {debugResult && (
                               <div className={cn('flex flex-col gap-2 rounded-lg border bg-card p-2.5 shadow-2xs', debugResult.error ? 'border-fail/40' : debugResult.pass ? 'border-pass/30' : 'border-warn/40')}>
@@ -865,32 +1080,33 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
                               </div>
                             )}
                           </div>
-                        ) : (
-                          <div className="flex flex-col gap-2 rounded-lg border bg-card p-3">
-                            <div className="flex items-center justify-between">
-                              <div className="font-bold text-xs text-foreground flex items-center gap-1.5">
-                                <FlaskConical className="size-3.5 text-primary" />
-                                详细试跑实验室 (Trial Lab)
-                              </div>
 
-                              <Btn size="sm" variant="primary" onClick={() => setLab(true)}>
-                                <FlaskConical className="size-3" />
-                                开启详细试跑
-                              </Btn>
-                            </div>
-
-                            {t === 'passed' ? (
-                              <div className="flex flex-wrap items-center gap-1.5 text-xs pt-1 border-t">
-                                <Tag tone="pass" className="gap-1">
-                                  <ShieldCheck className="size-3" aria-hidden="true" />
-                                  AST 门禁已通过
-                                </Tag>
-                                <Tag tone="pass">import 语法合规 ✓</Tag>
-                                <Tag tone="pass">output_schema 校验通过 ✓</Tag>
-                              </div>
+                        <div className="flex flex-col gap-1.5 rounded-lg border bg-card p-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-foreground">发布检查</span>
+                            {lintLoading ? (
+                              <span className="text-[10px] text-muted-foreground">检查中…</span>
+                            ) : lint ? (
+                              <span className="font-mono text-[10px] text-muted-foreground">
+                                {lint.capabilityId ? `${lint.capabilityId}@${lint.capabilityVersion}` : '未绑定能力'}
+                              </span>
                             ) : null}
                           </div>
-                        )}
+                          {!lintLoading && lint && lint.errors.length === 0 && lint.warnings.length === 0 ? (
+                            <span className="text-[11px] text-pass">字段、提示词、模型与输出维度均通过</span>
+                          ) : null}
+                          {lint?.errors.map((e) => (
+                            <div key={`e-${e.code}-${e.field ?? ''}`} className="text-[11px] leading-snug text-fail">
+                              <Mono className="font-bold">{e.code}</Mono> {e.message}
+                              {e.hint ? <span className="text-muted-foreground"> · {e.hint}</span> : null}
+                            </div>
+                          ))}
+                          {lint?.warnings.map((w) => (
+                            <div key={`w-${w.code}-${w.field ?? ''}`} className="text-[11px] leading-snug text-warn">
+                              <Mono className="font-bold">{w.code}</Mono> {w.message}
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     </Field>
                   </div>
@@ -948,18 +1164,44 @@ function AgentScorers({ initialImportCapId }: { initialImportCapId?: string }) {
                   </>
                 ) : (
                   <>
-                    {t === 'passed' ? (
+                    {lintUnavailable ? (
                       <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <Tag tone="pass" className="gap-1"><ShieldCheck className="size-3" aria-hidden="true" />AST 门禁</Tag>
-                        <Tag tone="pass">import ✓</Tag>
-                        <Tag tone="pass">output_schema ✓</Tag>
+                        <Tag tone="warn">校验服务不可用，暂不能发布</Tag>
+                      </div>
+                    ) : lint && !lint.ok ? (
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <Tag tone="fail">配置校验未通过 · {lint.summary.errors}</Tag>
+                        {lint.warnings.length ? <Tag tone="warn">告警 {lint.warnings.length}</Tag> : null}
+                      </div>
+                    ) : lint ? (
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <Tag tone="pass">字段 / 提示词 / 模型 / 输出维度 校验通过</Tag>
+                        {lint.warnings.length ? <Tag tone="warn">告警 {lint.warnings.length}</Tag> : null}
                       </div>
                     ) : null}
                     <div className="ml-auto flex items-center gap-2">
                       {publishMsg ? <span className="text-xs text-muted-foreground">{publishMsg}</span> : null}
-                      <Btn variant="primary" disabled={t !== 'passed' || publishing} onClick={handlePublish}>
+                      <Btn
+                        variant="primary"
+                        disabled={
+                          t !== 'passed' ||
+                          publishing ||
+                          lintLoading ||
+                          lintUnavailable ||
+                          (lint ? !lint.ok : true /* lint 结果还没回来：保守禁用 */)
+                        }
+                        onClick={handlePublish}
+                      >
                         <Upload className="size-4" aria-hidden="true" />
-                        {publishing ? '发布中…' : '发布评分器'}
+                        {publishing
+                          ? '发布中…'
+                          : t !== 'passed'
+                            ? '先试跑再发布'
+                            : lintUnavailable
+                              ? '校验不可用'
+                              : !lint
+                                ? '校验中…'
+                                : '发布评分器'}
                       </Btn>
                     </div>
                   </>

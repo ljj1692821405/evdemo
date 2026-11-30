@@ -129,7 +129,12 @@ def next_version(capability_id: str) -> str:
 # ========== 查询 ==========
 
 def list_versions(capability_id: str, limit: int = 50) -> list[dict[str, Any]]:
-    """列出某能力的历史版本（created_at 倒序）。"""
+    """列出某能力的历史版本（created_at 倒序）。
+
+    注意：按 capability_id 查询时**不加租户过滤**——
+    能力 ID 本身已经唯一，业务层保证 capability_id 不会跨租户冲突。
+    （list 场景的租户过滤在下方 list_all 里做。）
+    """
     sql = """
         SELECT id, capability_id, version, name, execution_type, created_by, created_at
         FROM eval_capability_versions
@@ -141,6 +146,45 @@ def list_versions(capability_id: str, limit: int = 50) -> list[dict[str, Any]]:
         rows = query(sql, params=(capability_id, limit), limit=limit)
     except ServiceError as exc:
         raise ServiceError(f"查询能力版本失败：{exc.message}", 500) from exc
+    return [row_to_version(r, with_config=False) for r in rows]
+
+
+def list_all(limit: int = 100) -> list[dict[str, Any]]:
+    """列出当前产线/业务可见的所有能力（每个 capability_id 取最新版本）。
+
+    过滤规则（与评分器一致）：
+      - 平台内置（org_id='system'）始终可见
+      - 当前租户的能力按 (org_id, product_line_id, agent_id) 三元组过滤
+      - 产线/业务为空时不加对应条件（兼容历史无归属数据）
+    """
+    from ...tenant import resolve_agent, resolve_org, resolve_product_line
+
+    org = resolve_org(None)
+    line = resolve_product_line(None)
+    agent = resolve_agent(None)
+
+    scope_clauses = ["org_id = %s"]
+    scope_params: list[object] = [org]
+    if line:
+        scope_clauses.append("product_line_id = %s")
+        scope_params.append(line)
+    if agent:
+        scope_clauses.append("agent_id = %s")
+        scope_params.append(agent)
+
+    where = f"(({' AND '.join(scope_clauses)}) OR org_id = 'system')"
+
+    sql = f"""
+        SELECT DISTINCT ON (capability_id)
+               id, capability_id, version, name, execution_type, created_by, created_at
+        FROM eval_capability_versions
+        WHERE {where}
+        ORDER BY capability_id, created_at DESC, id DESC
+    """
+    try:
+        rows = query(sql, params=tuple(scope_params), limit=limit)
+    except ServiceError as exc:
+        raise ServiceError(f"查询能力列表失败：{exc.message}", 500) from exc
     return [row_to_version(r, with_config=False) for r in rows]
 
 

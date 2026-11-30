@@ -1,6 +1,4 @@
-import { demoData, turnFieldValues, turnScores } from './demo-data'
-import { goldenCases } from './golden-seed'
-import { snapshots, type Scorer, type Verdict } from './mock-data'
+import type { Scorer, Verdict } from './mock-data'
 
 export type TrialUnit = {
   key: string
@@ -12,36 +10,13 @@ export type TrialUnit = {
   gtKeys: string[]
 }
 
-const findTurn = (u: TrialUnit) => {
-  const c = demoData.cases.find((x) => x.caseId === u.caseId)
-  const t = c?.turns.find((x) => x.turn === u.turn)
-  return c && t ? { c, t } : null
-}
-
-export function trialUnits(snapshotId: string): TrialUnit[] {
-  const snap = snapshots.find((s) => s.id === snapshotId)
-  if (!snap) return []
-  const caseIds = goldenCases.filter((c) => c.datasetId === snap.datasetId).map((c) => c.id)
-  return demoData.cases
-    .filter((c) => caseIds.includes(c.caseId))
-    .flatMap((c) =>
-      c.turns.map((t) => ({
-        key: `${c.caseId}#${t.turn}`,
-        caseId: c.caseId,
-        turn: t.turn,
-        turns: c.turns.length,
-        query: t.query,
-        tags: Object.values(c.labels).map(String),
-        gtKeys: Object.entries(t.gt)
-          .filter(([, points]) => points.length > 0)
-          .map(([key]) => key),
-      })),
-    )
+/** 试跑样本一律来自后端快照；前端不再持有演示轨迹。 */
+export function trialUnits(_snapshotId: string): TrialUnit[] {
+  return []
 }
 
 export function fieldValues(u: TrialUnit): Record<string, string | null> {
-  const found = findTurn(u)
-  return found ? turnFieldValues(found.c, found.t) : { user_query: u.query }
+  return { user_query: u.query }
 }
 
 export type DimResult = {
@@ -69,24 +44,16 @@ export type TrialResult = {
 
 export function runTrial(scorer: Scorer, u: TrialUnit, template: string, refs: string[], model: string, seq: number): TrialResult {
   const values = fieldValues(u)
-  const found = findTurn(u)
   const unbound = refs.filter((r) => !scorer.inputFields.includes(r))
   const tokensIn = Math.round(scorer.inputFields.reduce((s, f) => s + (values[f]?.length ?? 0), 0) * 1.4 + template.length * 0.8)
 
-  const dims: DimResult[] = scorer.outputs.map((key) => {
-    if (unbound.length) return { key, verdict: 'error', gt: null, evidence: [], reason: `变量未绑定：${unbound.join(', ')}` }
-    const scores = found ? turnScores(found.t) : {}
-    if (!(key in scores)) return { key, verdict: 'na', gt: null, evidence: [], reason: '该 case 未激活此维度' }
-    const score = scores[key]
-    if (!score) return { key, verdict: 'na', gt: null, evidence: [], reason: found?.t.skipReason || '本轮无 GT，不评' }
-    return {
-      key,
-      verdict: score.pass ? 'pass' : 'fail',
-      gt: null,
-      evidence: score.evidence ? [{ field: '证据分析', quote: score.evidence }] : [],
-      reason: score.reason,
-    }
-  })
+  const dims: DimResult[] = scorer.outputs.map((key) => ({
+    key,
+    verdict: (unbound.length ? 'error' : 'na') as Verdict,
+    gt: null,
+    evidence: [],
+    reason: unbound.length ? `变量未绑定：${unbound.join(', ')}` : '前端试跑已停用，请通过实验执行获取真实判定',
+  }))
 
   const now = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')

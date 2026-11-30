@@ -37,7 +37,7 @@ import { isValidFieldName, useFieldDict } from '@/lib/field-dict-store'
 import type { Dimension, Scorer } from '@/lib/mock-data'
 
 type InputSource = 'field' | 'text' | 'file'
-type InputMapping = { source: InputSource; field: string; isNew: boolean; text: string; fileName: string }
+type InputMapping = { source: InputSource; field: string; isNew: boolean; text: string; fileName: string; dataUrl: string }
 
 export type Scale5Criteria = {
   score5: string
@@ -88,13 +88,25 @@ const categoryFilters = [
 
 const acceptByType: Record<string, string> = { image: 'image/*', video: 'video/*', audio: 'audio/*' }
 
+/** 读本地文件为 base64 data URL（固定底料上传，平台统一 base64 口径，≤15MB）。 */
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader()
+    r.onload = () => resolve(String(r.result))
+    r.onerror = () => reject(r.error || new Error('读取文件失败'))
+    r.readAsDataURL(file)
+  })
+}
+
+const isMediaType = (t?: string) => t === 'image' || t === 'video' || t === 'audio'
+
 const toFieldName = (raw: string) => raw.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '')
 
 const isComplete = (m: InputMapping | undefined) => {
   if (!m) return false
   if (m.source === 'field') return m.isNew ? isValidFieldName(m.field) : m.field !== ''
   if (m.source === 'text') return m.text.trim() !== ''
-  return m.fileName !== ''
+  return m.dataUrl !== '' || m.fileName !== ''
 }
 
 export function CapabilityImportModal({
@@ -162,6 +174,7 @@ export function CapabilityImportModal({
         isNew: true,
         text: '',
         fileName: '',
+        dataUrl: '',
       },
     }))
     setNewFieldName('')
@@ -187,6 +200,7 @@ export function CapabilityImportModal({
         isNew: !registered && suggested !== '',
         text: '',
         fileName: '',
+        dataUrl: '',
       }
     })
     cap.supportedDimensions.forEach((d) => {
@@ -213,6 +227,7 @@ export function CapabilityImportModal({
   const [selectedDims, setSelectedDims] = useState<string[]>([])
   const [mappings, setMappings] = useState<Record<string, InputMapping>>(initData.mappings)
   const [rubrics, setRubrics] = useState<Record<string, Rubric>>(initData.rubrics)
+  const [fileError, setFileError] = useState('')
 
   const patchMapping = (name: string, patch: Partial<InputMapping>) =>
     setMappings((prev) => ({ ...prev, [name]: { ...prev[name], ...patch } }))
@@ -262,13 +277,21 @@ export function CapabilityImportModal({
     setIsAddingDim(false)
   }
 
-  const handleFile = (field: CapabilityInputField, file: File | undefined) => {
+  const handleFile = async (field: CapabilityInputField, file: File | undefined) => {
     if (!file) return
     if (field.type === 'text' || field.type === 'json') {
-      file.text().then((text) => patchMapping(field.name, { source: 'text', text }))
-    } else {
-      patchMapping(field.name, { fileName: file.name })
+      const text = await file.text()
+      patchMapping(field.name, { source: 'file', text, fileName: file.name, dataUrl: '' })
+      return
     }
+    // 图片/视频/音频：读成 base64 data URL 内联（平台统一口径，≤15MB）
+    if (file.size > 15 * 1024 * 1024) {
+      setFileError(`素材「${file.name}」超过 15MB，base64 内联会撑爆请求体，请压缩后再传。`)
+      return
+    }
+    setFileError('')
+    const dataUrl = await fileToDataUrl(file)
+    patchMapping(field.name, { source: 'file', dataUrl, fileName: file.name, text: '' })
   }
 
   // 切换维度选中状态（支持点击卡片任意大边框区域触发）
@@ -360,6 +383,20 @@ export function CapabilityImportModal({
       status: 'draft',
       implType: currentCap.executionType === 'python_adapter' ? 'script' : 'llm_judge',
       inputFields: activeInputs.map((f) => mappings[f.name].field || f.name),
+      // 固定素材（上传的 base64 图片/视频，或固定文本参数）随评分器一起带走，
+      // 批量跑分时对所有 case 共用；来源为 field 的字段按 path 从快照取，不进这里。
+      fixedInputs: activeInputs
+        .map((f) => {
+          const m = mappings[f.name]
+          if (m?.source === 'file' && (m.dataUrl || m.text)) {
+            return { name: f.name, kind: 'file' as const, value: m.dataUrl || m.text }
+          }
+          if (m?.source === 'text' && m.text.trim()) {
+            return { name: f.name, kind: 'text' as const, value: m.text }
+          }
+          return null
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null),
       outputs: selectedDims,
       promptTemplate: `${inputSection}\n\n# 评测判定准绳 (Rubrics)\n${rubricSection}`,
       background: currentCap.scenario || '',
@@ -497,7 +534,7 @@ export function CapabilityImportModal({
                     当前选用能力底座：{currentCap.name}
                   </div>
                   <div className="text-[11px] text-muted-foreground mt-0.5">
-                    请自主勾选需要的业务评测维度，或新增自定义维度（已选 {selectedDims.length} 项）
+                    已选 {selectedDims.length} 项
                   </div>
                 </div>
                 <Btn size="sm" variant="primary" onClick={() => setIsAddingDim(true)}>
@@ -591,10 +628,6 @@ export function CapabilityImportModal({
                       </div>
                       <Tag tone="warn">1~5 分量表</Tag>
                     </div>
-
-                    <p className="text-[11px] text-muted-foreground">
-                      为大模型或裁判人员清晰定义每一档得分的判定标尺（Rubric），裁判将严格遵循此分档打分：
-                    </p>
 
                     <div className="space-y-2">
                       {[
@@ -741,9 +774,6 @@ export function CapabilityImportModal({
                       <span className="font-semibold text-foreground text-xs">消费输入字段列表 ({activeInputFields.length})</span>
                       <Tag tone="primary">与评分器输入字段完全对齐</Tag>
                     </div>
-                    <p className="text-[11px] text-muted-foreground mt-0.5">
-                      定义本次评测需从仿真日志中提取的字段。支持自由增删与按需组合，不限制字段数量。
-                    </p>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -820,6 +850,7 @@ export function CapabilityImportModal({
                       <option value="text">text (文本)</option>
                       <option value="json">json (结构化)</option>
                       <option value="image">image (图片)</option>
+                      <option value="video">video (视频)</option>
                       <option value="number">number (数值)</option>
                     </select>
                     <Btn size="sm" variant="primary" onClick={() => handleAddField()} disabled={!newFieldName.trim()}>
@@ -833,6 +864,11 @@ export function CapabilityImportModal({
               </div>
 
               {/* 输入字段卡片列 (复刻外部评分器输入字段展示，高度规整对齐) */}
+              {fileError && (
+                <div className="rounded-md border border-fail/40 bg-fail-soft px-3 py-2 text-xs text-fail">
+                  {fileError}
+                </div>
+              )}
               <div className="flex flex-col gap-2">
                 {activeInputFields.map((field) => {
                   const m = mappings[field.name] || {
@@ -841,6 +877,7 @@ export function CapabilityImportModal({
                     isNew: false,
                     text: '',
                     fileName: '',
+                    dataUrl: '',
                   }
                   return (
                     <div
@@ -865,16 +902,62 @@ export function CapabilityImportModal({
                         </div>
                       </div>
 
-                      {/* 中间：映射到的仿真日志字段（下拉选择或直接映射） */}
+                      {/* 中间：取值来源切换（项目字段 / 固定文本 / 上传素材） */}
                       <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-[11px] text-muted-foreground">仿真提取键：</span>
-                        <input
-                          type="text"
-                          value={m.field || field.name}
-                          onChange={(e) => patchMapping(field.name, { field: e.target.value, source: 'field' })}
-                          placeholder="仿真日志对应字段"
-                          className="h-8 w-44 rounded border border-input bg-background px-2.5 font-mono text-xs text-foreground"
-                        />
+                        <div className="flex items-center gap-0.5 rounded-md border border-input bg-card p-0.5">
+                          {sources.map((src) => {
+                            const Icon = src.icon
+                            // 非媒体字段不提供"上传素材"；媒体字段(image/video/audio)才需要底料上传
+                            if (src.id === 'file' && !isMediaType(field.type)) return null
+                            return (
+                              <button
+                                key={src.id}
+                                type="button"
+                                title={src.label}
+                                onClick={() => patchMapping(field.name, { source: src.id })}
+                                className={cn(
+                                  'flex size-7 items-center justify-center rounded transition-colors',
+                                  m.source === src.id
+                                    ? 'bg-primary text-primary-foreground'
+                                    : 'text-muted-foreground hover:text-foreground',
+                                )}
+                              >
+                                <Icon className="size-3.5" />
+                              </button>
+                            )
+                          })}
+                        </div>
+
+                        {m.source === 'field' && (
+                          <input
+                            type="text"
+                            value={m.field || field.name}
+                            onChange={(e) => patchMapping(field.name, { field: e.target.value, source: 'field' })}
+                            placeholder="仿真日志对应字段"
+                            className="h-8 w-40 rounded border border-input bg-background px-2.5 font-mono text-xs text-foreground"
+                          />
+                        )}
+                        {m.source === 'text' && (
+                          <input
+                            type="text"
+                            value={m.text}
+                            onChange={(e) => patchMapping(field.name, { text: e.target.value, source: 'text' })}
+                            placeholder="固定文本/参数"
+                            className="h-8 w-40 rounded border border-input bg-background px-2.5 text-xs text-foreground"
+                          />
+                        )}
+                        {m.source === 'file' && (
+                          <label className="flex h-8 w-40 cursor-pointer items-center gap-1.5 rounded border border-input bg-background px-2 text-xs text-muted-foreground hover:border-primary/50">
+                            <Upload className="size-3.5 shrink-0" />
+                            <span className="truncate">{m.fileName || `上传${isMediaType(field.type) ? (field.type === 'video' ? '视频' : field.type === 'audio' ? '音频' : '图片') : '文件'}`}</span>
+                            <input
+                              type="file"
+                              accept={acceptByType[field.type] || undefined}
+                              className="hidden"
+                              onChange={(e) => handleFile(field, e.target.files?.[0])}
+                            />
+                          </label>
+                        )}
                       </div>
 
                       {/* 右侧操作：删除按钮 */}

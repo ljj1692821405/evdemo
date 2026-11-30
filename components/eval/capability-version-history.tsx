@@ -29,6 +29,9 @@ export function capabilityToConfig(cap: RegisteredCapability): Record<string, an
     intro: cap.intro,
     scenario: cap.scenario,
     tags: cap.tags,
+    // 能力自带的场景说明作为 system prompt 兜底（评分器可用 background 覆盖）。
+    // 之前只发 inputSchema，导致能力发布后 system prompt 为空。
+    system_prompt: [cap.intro, cap.scenario].filter(Boolean).join('\n'),
   }
 }
 

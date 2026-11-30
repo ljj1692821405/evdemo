@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { exchangeFeishuCode } from '@/lib/api-client'
 import { consumeLoginState, setSessionToken } from '@/lib/auth-store'
@@ -27,12 +27,9 @@ function exchangeOnce(code: string, state: string): Promise<ExchangeResult> {
 }
 
 /**
- * 飞书登录回调页。
- *
- * 飞书把浏览器重定向到这里并带上 ?code=xxx。这里把 code 交给后端换取会话：
- * app_secret 只在服务端，浏览器全程不接触。
+ * 飞书登录回调页内部组件
  */
-export default function FeishuCallbackPage() {
+function CallbackContent() {
   const router = useRouter()
   const params = useSearchParams()
   const [error, setError] = useState('')
@@ -98,6 +95,28 @@ export default function FeishuCallbackPage() {
         )}
       </div>
     </div>
+  )
+}
+
+/**
+ * 飞书登录回调页。
+ *
+ * 飞书把浏览器重定向到这里并带上 ?code=xxx。这里把 code 交给后端换取会话：
+ * app_secret 只在服务端，浏览器全程不接触。
+ */
+export default function FeishuCallbackPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-dvh items-center justify-center px-6">
+          <div className="w-full max-w-sm text-center">
+            <div className="mb-3 text-sm font-medium">加载中…</div>
+          </div>
+        </div>
+      }
+    >
+      <CallbackContent />
+    </Suspense>
   )
 }
 

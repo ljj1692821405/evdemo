@@ -20,34 +20,56 @@ import {
   LogOut,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { useLines, useScope } from '@/lib/tenant-store'
+import { useScope, useScopePipelines } from '@/lib/tenant-store'
 import { useAuth } from '@/lib/auth-store'
 
 const selectCls =
   'h-7 w-full rounded border border-sidebar-border bg-sidebar-accent/40 px-1.5 text-xs text-sidebar-accent-foreground focus-visible:outline-2 focus-visible:outline-sidebar-primary'
 
+/**
+ * 侧边栏产线/业务切换器。
+ *
+ * 数据源：useScope() 内部从后端 /api/pipelines + /api/pipelines/{id}/agents 拉取真实数据，
+ * SWR 全局去重。所有页面只需要用 useScope() 就能拿到当前选中项，切换会自动响应式更新。
+ */
 function ScopeSwitcher() {
-  const { lines } = useLines()
-  const scope = useScope()
+  const { line, agent, setLine, setAgent } = useScope()
+  // pipelines 列表直接从同一 SWR 缓存读（避免二次请求）
+  const allPipelines = useScopePipelines()
+
   return (
     <div className="flex flex-col gap-1.5 border-b border-sidebar-border px-3 py-3">
       <label className="flex flex-col gap-1">
         <span className="text-[10px] font-medium uppercase tracking-wider text-sidebar-foreground/60">产线</span>
-        <select className={selectCls} value={scope.line?.id ?? ''} onChange={(e) => scope.setLine(e.target.value)}>
-          {lines.map((l) => (
-            <option key={l.id} value={l.id}>{l.name}</option>
-          ))}
+        <select
+          className={selectCls}
+          value={line?.id ?? ''}
+          onChange={(e) => setLine(e.target.value)}
+          disabled={!allPipelines.length}
+        >
+          {allPipelines.length ? (
+            allPipelines.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))
+          ) : (
+            <option value="">加载中…</option>
+          )}
         </select>
       </label>
       <label className="flex flex-col gap-1">
-        <span className="text-[10px] font-medium uppercase tracking-wider text-sidebar-foreground/60">Agent</span>
-        <select className={selectCls} value={scope.agent?.id ?? ''} onChange={(e) => scope.setAgent(e.target.value)} disabled={!scope.line?.agents.length}>
-          {scope.line?.agents.length ? (
-            scope.line.agents.map((a) => (
+        <span className="text-[10px] font-medium uppercase tracking-wider text-sidebar-foreground/60">业务</span>
+        <select
+          className={selectCls}
+          value={agent?.id ?? ''}
+          onChange={(e) => setAgent(e.target.value)}
+          disabled={!line?.agents.length}
+        >
+          {line?.agents.length ? (
+            line.agents.map((a) => (
               <option key={a.id} value={a.id}>{a.name}</option>
             ))
           ) : (
-            <option value="">未接入 Agent</option>
+            <option value="">暂无业务</option>
           )}
         </select>
       </label>

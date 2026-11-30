@@ -1,8 +1,9 @@
 'use client'
 
-import { useCallback } from 'react'
+import { useCallback, useEffect } from 'react'
 import { DEMO_AGENT_ID } from './mock-data'
 import { useShared } from './shared-store'
+import { setActiveScope } from './api-client'
 
 export type ModelRole = 'target' | 'judge' | 'sim_user'
 export type Protocol = 'HTTP' | 'SSE' | 'gRPC'
@@ -155,18 +156,75 @@ export function useLines() {
 }
 
 type Scope = { lineId: string; agentId: string }
-const seedScope: Scope = { lineId: 'pl_heyreel', agentId: DEMO_AGENT_ID }
+const seedScope: Scope = { lineId: '', agentId: '' }
+
+/** 后端真实产线/业务数据缓存。SWR 全局去重，所有组件共享同一份。 */
+function useBackendScopeData() {
+  const [pipelines, setPipelines] = useShared<ProductLine[]>('backend-pipelines', [])
+
+  // 首次挂载拉产线 + 每条产线下的业务。挂载后再 refetch 一次用来覆盖初始空数组。
+  // SWR fallback 让所有组件看同一份快照，不会来回闪烁。
+  if (typeof window !== 'undefined' && pipelines.length === 0) {
+    // 顶层 effect-less 加载：Promise 只在第一次真正触发，由 useShared 的 SWR key 做去重
+    void (async () => {
+      try {
+        const { listPipelines, listPipelineAgents } = await import('./api-client')
+        const list = await listPipelines()
+        if (!list.length) return
+        const withAgents = await Promise.all(
+          list.map(async (p) => {
+            const agents = await listPipelineAgents(p.id).catch(() => [])
+            return {
+              id: p.id,
+              name: p.name,
+              code: p.code,
+              owner: p.owner,
+              desc: p.desc,
+              // 把后端 PipelineAgentDTO 映射成老 Agent 形状，兼容既有 useScope 消费者
+              agents: agents.map((a) => ({
+                id: a.id,
+                name: a.name,
+                code: a.code,
+                endpoint: a.endpoint,
+                protocol: (a.protocol as Protocol) || 'HTTP',
+                owner: a.owner,
+                models: [],
+                tasks: [],
+              })),
+            } as ProductLine
+          }),
+        )
+        setPipelines(withAgents)
+      } catch {
+        // 后端不可用时留空数组，页面会显示空态
+      }
+    })()
+  }
+
+  return pipelines
+}
 
 export function useScope() {
-  const { lines } = useLines()
+  const pipelines = useBackendScopeData()
   const [scope, setScope] = useShared<Scope>('scope', seedScope)
-  const line = lines.find((l) => l.id === scope.lineId) ?? lines[0]
+
+  // 选中项解析：scope 有记录就用它，否则取第一条
+  const line = pipelines.find((l) => l.id === scope.lineId) ?? pipelines[0]
   const agent = line?.agents.find((a) => a.id === scope.agentId) ?? line?.agents[0]
+
+  // 同步选中值到 api-client 的 module-level activeScope，
+  // 所有通过 scopeHeaders() 发出的请求会自动带上当前产线/业务头。
+  // 用 useEffect 保证每次 line/agent 变化时都能被最新组件挂载时触发。
+  useEffect(() => {
+    setActiveScope({ lineId: line?.id ?? '', agentId: agent?.id ?? '' })
+  }, [line?.id, agent?.id])
+
   return {
     line,
     agent,
     setLine: (lineId: string) => {
-      const l = lines.find((x) => x.id === lineId)
+      const l = pipelines.find((x) => x.id === lineId)
+      // 切产线自动把 agent 置为该产线第一个业务（可能为空）
       setScope({ lineId, agentId: l?.agents[0]?.id ?? '' })
     },
     setAgent: (agentId: string) => setScope({ lineId: line?.id ?? '', agentId }),
@@ -174,12 +232,81 @@ export function useScope() {
   }
 }
 
+/** 侧边栏 ScopeSwitcher 用：拿产线列表（与 useScope 共享同一份 SWR 缓存，不会多发请求）。 */
+export function useScopePipelines() {
+  return useBackendScopeData()
+}
+
 const seedCache = new Map<string, unknown>()
+
+/**
+ * demo 床判定：C 端业务（Skill-Agent 工作流）当作初始 seed 床，
+ * 让 goldenDatasets / seedScorers / seedDimensions 这类前端 mock 在切到它时自动下发。
+ * B 端业务（manjv-workflow）保持空壳，由 PM 配真实数据。
+ *
+ * 为什么不用 agent_id 做判定：
+ *   agent_id 是 UUID，重建数据库后值会变；agent.code 是业务代码，稳定。
+ */
+function isSeedBed(agentCode?: string): boolean {
+  return agentCode === 'skill-agent'
+}
 
 export function useAgentShared<T>(key: string, seed: (isDemo: boolean) => T, agentIdOverride?: string) {
   const { agent } = useScope()
   const agentId = agentIdOverride ?? agent?.id ?? 'none'
   const cacheKey = `${key}:${agentId}`
-  if (!seedCache.has(cacheKey)) seedCache.set(cacheKey, seed(agentId === DEMO_AGENT_ID))
+  if (!seedCache.has(cacheKey)) seedCache.set(cacheKey, seed(isSeedBed(agent?.code)))
   return useShared<T>(cacheKey, seedCache.get(cacheKey) as T)
+}
+
+const PERSIST_PREFIX = 'eval_draft:'
+
+function readPersisted<T>(storageKey: string): T | undefined {
+  if (typeof window === 'undefined') return undefined
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    return raw ? (JSON.parse(raw) as T) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 带 localStorage 持久化的 agent 级共享状态。
+ *
+ * 评估平台里「维度注册表」「评分器草稿」按设计只在前端内存里活着（不落库），
+ * 但纯内存会导致刷新即丢配置。这里把草稿顺手写进 localStorage：
+ * 仍然不是权威数据（发布后才入库），但至少不会因为一次 F5 白配。
+ */
+export function useAgentPersistent<T>(key: string, seed: (isDemo: boolean) => T, agentIdOverride?: string) {
+  const { agent } = useScope()
+  const agentId = agentIdOverride ?? agent?.id ?? 'none'
+  const cacheKey = `${key}:${agentId}`
+  const storageKey = `${PERSIST_PREFIX}${cacheKey}`
+  if (!seedCache.has(cacheKey)) {
+    const persisted = readPersisted<T>(storageKey)
+    // 空数组按「没存过」处理：切换产线/业务时曾把空态写进过 localStorage，
+    // 若直接采用，会把 seed 里的维度、评分器定义永久顶成空白，页面再也回不来。
+    const usable = Array.isArray(persisted) && persisted.length === 0 ? undefined : persisted
+    seedCache.set(cacheKey, usable ?? seed(isSeedBed(agent?.code)))
+  }
+  const [value, setValue] = useShared<T>(cacheKey, seedCache.get(cacheKey) as T)
+  const setPersisted = useCallback(
+    (next: T | ((prev: T) => T)) => {
+      setValue((prev) => {
+        const base = (prev ?? (seedCache.get(cacheKey) as T)) as T
+        const resolved = typeof next === 'function' ? (next as (p: T) => T)(base) : next
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem(storageKey, JSON.stringify(resolved))
+          } catch {
+            // 配额不足/隐私模式：持久化失败不影响内存态
+          }
+        }
+        return resolved
+      })
+    },
+    [setValue, storageKey, cacheKey],
+  )
+  return [value, setPersisted] as const
 }

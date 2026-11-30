@@ -11,7 +11,7 @@ import {
   type FieldEntry,
   type Scorer,
 } from './mock-data'
-import { useAgentShared } from './tenant-store'
+import { useAgentPersistent, useAgentShared } from './tenant-store'
 
 export { useShared } from './shared-store'
 
@@ -60,11 +60,11 @@ const seedScorerList = (isDemo: boolean): Scorer[] => (isDemo ? seedScorers : []
 const seedDimensionList = (isDemo: boolean): Dimension[] => (isDemo ? seedDimensions : [])
 
 export function useScorers() {
-  return useAgentShared<Scorer[]>('scorers', seedScorerList)
+  return useAgentPersistent<Scorer[]>('scorers', seedScorerList)
 }
 
 export function useDimensions(agentId?: string) {
-  return useAgentShared<Dimension[]>('dimensions', seedDimensionList, agentId)
+  return useAgentPersistent<Dimension[]>('dimensions', seedDimensionList, agentId)
 }
 
 export const isRawPath = (p: string) => p.startsWith('raw.')

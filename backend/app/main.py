@@ -22,6 +22,7 @@ from .routers import (
     experiment_router,
     flow_config_router,
     judge_router,
+    pipeline_router,
     result_router,
     scorer_router,
     snapshot_router,
@@ -63,14 +64,42 @@ async def lifespan(_: FastAPI):
     except Exception as exc:  # noqa: BLE001 回收失败不该阻止服务启动
         log.warning("启动回收/补投失败：%s", exc)
 
+    # 实验 run 回收：task_executor 管的是仿真任务，这里独立回收 eval_experiment_runs
+    # 的僵尸记录（前端建的实验 run 在进程崩溃时会卡住 queued/running，没其他人管）。
+    from .services.experiment_management import experiment_service as _exp_svc
+    try:
+        reaped = _exp_svc.reap_stale_runs(stale_minutes=60)
+        if reaped:
+            log.info("启动回收：实验 run 僵尸 %d 条", reaped)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("回收实验僵尸 run 失败：%s", exc)
+
+    # 常驻回收协程：每 5 分钟扫一次。频率够低不占资源；够高让 1 小时阈值不至于错过
+    # 新建的 run 自己触达阈值的那段时间（PM 等得起 5 分钟，等不起整小时）。
+    async def _reap_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(300)
+                n = _exp_svc.reap_stale_runs(stale_minutes=60)
+                if n:
+                    log.info("定时回收：实验 run 僵尸 %d 条", n)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 单次失败不要终结协程
+                log.warning("定时回收实验 run 失败：%s", exc)
+
+    reaper = asyncio.create_task(_reap_loop())
+
     try:
         yield
     finally:
         worker.cancel()
-        try:
-            await worker
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
+        reaper.cancel()
+        for t in (worker, reaper):
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         await llm_service.close_client()
 
 
@@ -124,6 +153,7 @@ def create_app() -> FastAPI:
     app.include_router(capability_router.router)
     app.include_router(experiment_router.router)
     app.include_router(snapshot_router.router)
+    app.include_router(pipeline_router.router)
 
     return app
 

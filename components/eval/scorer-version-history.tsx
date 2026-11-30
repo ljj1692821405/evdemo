@@ -1,10 +1,11 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { History, GitCompare, RotateCcw, RefreshCw, ChevronDown, ChevronRight } from 'lucide-react'
+import { History, GitCompare, RotateCcw, RefreshCw, ChevronDown, ChevronRight, Eye } from 'lucide-react'
 import { Panel, Tag, Mono, Th, Td, Btn } from './primitives'
 import type { Scorer } from '@/lib/mock-data'
 import type { ScorerVersionMeta } from '@/lib/api-client'
+import { ScorerVersionDetailDialog } from './scorer-version-detail-dialog'
 
 /**
  * 评分器版本历史面板（接入后端 append-only 版本表）。
@@ -30,6 +31,7 @@ export function ScorerVersionHistory({
   const [diff, setDiff] = useState<any | null>(null)
   const [diffing, setDiffing] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [detail, setDetail] = useState<ScorerVersionMeta | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -60,6 +62,7 @@ export function ScorerVersionHistory({
     setVersions([])
     setDiff(null)
     setError(null)
+    setDetail(null)
   }, [scorerId])
 
   useEffect(() => {
@@ -163,10 +166,16 @@ export function ScorerVersionHistory({
                         <Td className="text-xs text-muted-foreground">{(v.createdAt || '').replace('T', ' ').slice(0, 16)}</Td>
                         <Td className="text-xs text-muted-foreground">{v.note || '—'}</Td>
                         <Td className="text-right">
-                          <Btn size="sm" disabled={busy} onClick={() => doRestore(v.version)}>
-                            <RotateCcw className="size-3.5" aria-hidden="true" />
-                            取回
-                          </Btn>
+                          <div className="inline-flex items-center gap-1.5">
+                            <Btn size="sm" variant="ghost" onClick={() => setDetail(v)}>
+                              <Eye className="size-3.5" aria-hidden="true" />
+                              查看
+                            </Btn>
+                            <Btn size="sm" disabled={busy} onClick={() => doRestore(v.version)}>
+                              <RotateCcw className="size-3.5" aria-hidden="true" />
+                              取回
+                            </Btn>
+                          </div>
                         </Td>
                       </tr>
                     ))}
@@ -242,23 +251,43 @@ export function ScorerVersionHistory({
           )}
         </div>
       )}
+
+      {detail ? (
+        <ScorerVersionDetailDialog
+          scorerId={scorerId}
+          meta={detail}
+          currentVersion={currentVersion}
+          onClose={() => setDetail(null)}
+          onRestore={(v) => {
+            setDetail(null)
+            doRestore(v)
+          }}
+        />
+      ) : null}
     </Panel>
   )
 }
 
-/** 把后端版本 config 反向映射回前端 Scorer 草稿字段。 */
+/** 把后端版本 config 反向映射回前端 Scorer 草稿字段。
+
+    兼容两类 config：
+    · 新版 camelCase（inputFields / promptTemplate / judgeModel）；
+    · 后端运行器侧的 snake_case（selected_fields / user_prompt_template / modelName），
+      历史版本可能是这种写法，不兼容的话 restore 回来 UI 显示全空。 */
 export function configToScorerPatch(config: Record<string, any>): Partial<Scorer> {
   return {
     name: config.name,
     implType: config.implType,
-    inputFields: config.inputFields ?? [],
-    outputs: config.outputs ?? [],
-    promptTemplate: config.promptTemplate ?? '',
-    background: config.background ?? '',
-    judgeModel: config.judgeModel ?? '',
-    scriptId: config.scriptId ?? undefined,
+    inputFields: config.inputFields ?? config.selected_fields ?? [],
+    fixedInputs: config.fixedInputs ?? [],
+    outputs: config.outputs ?? config.outputFields ?? [],
+    promptTemplate: config.promptTemplate ?? config.user_prompt_template ?? '',
+    background: config.background ?? config.system_prompt ?? '',
+    judgeModel: config.judgeModel ?? config.modelName ?? config.model ?? '',
+    scriptId: config.scriptId ?? config.script_id ?? undefined,
     evidenceScript: config.evidenceScript ?? undefined,
-    referenceCapabilityId: config.referenceCapabilityId ?? undefined,
+    referenceCapabilityId:
+      config.referenceCapabilityId ?? config.capabilityId ?? config.capabilityRef?.id ?? undefined,
   }
 }
 

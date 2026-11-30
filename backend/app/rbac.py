@@ -35,10 +35,13 @@ PERM_EVAL_WRITE = "eval:write"
 PERM_USER_ADMIN = "user:admin"
 
 # 角色 → 权限点。admin 额外在 is_admin() 里单独放行，避免这里重复列出全部。
+# 说明：eval:write 覆盖「快照固化 / 实验创建与运行 / 能力与评分器发布」，
+# 这是评测平台的主流程，PM 日常必用，因此 member 也必须具备；
+# 流程、任务、数据集的写权限仍只给 editor 及以上。
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     ROLE_ADMIN: {PERM_FLOW_WRITE, PERM_TASK_WRITE, PERM_DATASET_WRITE, PERM_JUDGE_RUN, PERM_USER_ADMIN, PERM_EVAL_WRITE},
     ROLE_EDITOR: {PERM_FLOW_WRITE, PERM_TASK_WRITE, PERM_DATASET_WRITE, PERM_JUDGE_RUN, PERM_EVAL_WRITE},
-    ROLE_MEMBER: {PERM_TASK_WRITE, PERM_JUDGE_RUN},
+    ROLE_MEMBER: {PERM_TASK_WRITE, PERM_JUDGE_RUN, PERM_EVAL_WRITE},
     ROLE_VIEWER: set(),
 }
 

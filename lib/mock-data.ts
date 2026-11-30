@@ -1,5 +1,4 @@
-import { demoData, hasGroundTruth, shortTime, turnFieldValues, turnScores, type DemoCase } from './demo-data'
-import { goldenCases, goldenDatasets } from './golden-seed'
+/** 与后端 eval_fields 契约无关的展示层类型与配置。演示数据已全部移除，数据一律来自后端。 */
 
 export type Verdict = 'pass' | 'fail' | 'na' | 'error'
 
@@ -45,20 +44,7 @@ export type FieldEntry = {
 
 export const fieldDictVersion = 'fd_v1'
 
-const datasetOrder = (c: DemoCase) => {
-  const datasetId = goldenCases.find((g) => g.id === c.caseId)?.datasetId
-  const i = goldenDatasets.findIndex((d) => d.id === datasetId)
-  return i === -1 ? goldenDatasets.length : i
-}
-
-const demoCases = [...demoData.cases].sort((a, b) => datasetOrder(a) - datasetOrder(b))
-const demoTurns = demoCases.flatMap((c) => c.turns.map((t) => ({ c, t })))
-const turnValues = demoTurns.map(({ c, t }) => turnFieldValues(c, t))
-
-const avgTokens = (name: string) => {
-  const sizes = turnValues.map((v) => v[name]?.length ?? 0).filter((n) => n > 0)
-  return sizes.length ? Math.round((sizes.reduce((a, b) => a + b, 0) / sizes.length) * 1.4) : 0
-}
+const avgTokens = (_name: string) => 0
 
 const turnField = (logicalName: string, key: string, description: string, context?: FieldContext): FieldEntry => ({
   logicalName,
@@ -107,40 +93,10 @@ export const fieldDict: FieldEntry[] = [
   derivedField('temporal_audit_summary', 'temporal_tracker', '多轮时序审计'),
 ]
 
-const clip = (text: string, max = 200) => (text.length > max ? `${text.slice(0, max)}…` : text)
+/** 演示轨迹已移除；字段字典保留结构，实际取值来自后端 eval_snapshots。 */
+export const sampleSimTraj: Record<string, unknown> = {}
 
-const sampleCase = demoCases.find((c) => c.turns.some((t) => t.cards.length > 0)) ?? demoCases[0]
-const sampleTurn = sampleCase.turns[0]
-
-export const sampleSimTraj = {
-  sim_traj: {
-    case_id: sampleCase.caseId,
-    ...sampleCase.labels,
-    turns_gt: { turn_1: sampleTurn.gt },
-    turns: [
-      {
-        query: sampleTurn.query,
-        agent_reply: clip(sampleTurn.agentReply),
-        status: sampleTurn.status,
-        action_sequence: sampleTurn.actions,
-        interactive_cards: sampleTurn.cards.map((card) => ({ title: card.title, selected: card.selected })),
-        write_confirm: sampleTurn.writeConfirm,
-        file_actions: sampleTurn.fileOps,
-        workspace_before: clip(sampleTurn.wsBefore),
-        workspace_after: clip(sampleTurn.wsAfter),
-      },
-    ],
-  },
-}
-
-const derivedNames = fieldDict.filter((f) => f.source === 'derived').map((f) => f.logicalName)
-
-export const derivedSamples: Record<string, string> = Object.fromEntries(
-  derivedNames.flatMap((name) => {
-    const value = turnValues.find((v) => v[name])?.[name]
-    return value ? [[name, clip(value, 400)]] : []
-  }),
-)
+export const derivedSamples: Record<string, string> = {}
 
 export type Dimension = {
   key: string
@@ -207,30 +163,10 @@ export type Scorer = {
   referenceCapabilityId?: string
 }
 
-const scorerIdOfDim = (dim: string) => dimDefs.find((d) => d.key === dim)?.scorerId ?? dimDefs[0].scorerId
+/** 评分器一律来自后端 /api/scorers（含版本快照），不再有前端演示评分器。 */
+export const scorers: Scorer[] = []
 
-export const scorers: Scorer[] = dimDefs.map((d) => {
-  const prompt = demoData.dimPrompts[d.key]
-  return {
-    id: d.scorerId,
-    name: d.scorerName,
-    outputs: [d.key],
-    implType: d.implType,
-    inputFields: d.inputFields,
-    ...(prompt
-      ? {
-          promptVersion: `${d.scorerId.replace(/^sc_/, 'pt_')}@v1`,
-          judgeModel: 'openai/gpt-5.4-mini',
-          promptTemplate: `${prompt}\n\n${d.inputFields.map((f) => `## ${f}\n{{${f}}}`).join('\n')}`,
-        }
-      : {}),
-    scriptId: d.scriptId,
-    evidenceScript: d.evidenceScript,
-    status: 'published',
-    version: 1,
-    createdBy: '评测开发',
-  }
-})
+const scorerIdOfDim = (dim: string) => dimDefs.find((d) => d.key === dim)?.scorerId ?? dimDefs[0]?.scorerId ?? dim
 
 export type SimJobStatus = 'pending' | 'running' | 'completed' | 'partial_failed' | 'failed'
 
@@ -268,46 +204,13 @@ export type Snapshot = {
   configVersionId?: string
 }
 
-const demoRuns = demoCases.map((c, i) => {
-  const datasetId = goldenCases.find((g) => g.id === c.caseId)?.datasetId ?? `ds_${c.caseId}`
-  const slug = datasetId.replace(/^ds_dim_/, '')
-  const dimKeys = Array.from(new Set(c.turns.flatMap((t) => Object.keys(turnScores(t)))))
-  const configVersionId = i < 3 ? 'cv_w1_v1' : i === 3 ? 'cv_w2_v1' : i === 4 ? 'cv_w2_v2' : 'cv_w2_v3'
-  return {
-    c,
-    stageId: i < 3 ? 'stg_w1' : 'stg_w2',
-    configVersionId,
-    datasetId,
-    datasetName: goldenDatasets.find((d) => d.id === datasetId)?.name ?? c.caseId,
-    jobId: `job_${slug}`,
-    snapshotId: `snap_${slug}`,
-    expId: `exp_${slug}`,
-    runId: `run_${slug}`,
-    dimKeys,
-    scorerIds: dimKeys.map(scorerIdOfDim),
-    note: `澄清策略 ${Array.from(new Set(c.turns.map((t) => t.clarifyPolicy).filter(Boolean))).join(' / ') || '—'}`,
-    at: shortTime(c.runTime),
-  }
-})
+/** 仿真任务一律来自后端；前端不再持有演示任务。 */
+export const simJobs: SimJob[] = []
 
-export const simJobs: SimJob[] = demoRuns.map((r) => ({
-  id: r.jobId,
-  datasetId: r.datasetId,
-  script: '01_simulate_single.py',
-  status: 'completed',
-  done: 1,
-  total: 1,
-  failed: 0,
-  startedAt: r.at,
-  snapshotId: r.snapshotId,
-  stageId: r.stageId,
-  configVersionId: r.configVersionId,
-  errors: [],
-}))
-
+/** 快照一律来自后端 /api/snapshots。 */
 export const snapshots: Snapshot[] = []
 
-export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed'
+export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'
 
 export type Run = {
   id: string
@@ -331,21 +234,11 @@ export type Experiment = {
   fieldDictVersion: string
 }
 
-export const experiments: Experiment[] = demoRuns.map((r) => ({
-  id: r.expId,
-  name: r.datasetName,
-  snapshotId: r.snapshotId,
-  scorerIds: r.scorerIds,
-  weights: Object.fromEntries(r.dimKeys.map((k) => [k, Number((1 / r.dimKeys.length).toFixed(2))])),
-  createdBy: '评测开发',
-  createdAt: r.at,
-  fieldDictVersion,
-}))
+/** 实验一律来自后端 /api/experiments。 */
+export const experiments: Experiment[] = []
 
-export const runs: Run[] = demoRuns.map((r) => {
-  const units = r.c.turns.reduce((n, t) => n + Object.keys(turnScores(t)).length, 0)
-  return { id: r.runId, experimentId: r.expId, status: 'completed', units, doneUnits: units, errors: 0, startedAt: r.at, cost: '—' }
-})
+/** 运行记录一律来自后端 /api/experiments/{id}/runs。 */
+export const runs: Run[] = []
 
 export type DimStat = {
   key: string
@@ -374,45 +267,8 @@ export type RunStats = {
   cost: { tokens: string; calls: number; fee: string }
 }
 
-export const runStats: Record<string, RunStats> = Object.fromEntries(
-  demoRuns.map((r) => {
-    const scored = r.c.turns.flatMap((t) => Object.entries(turnScores(t)).map(([dim, score]) => ({ t, dim, score })))
-    const dims: DimStat[] = r.dimKeys.map((dim) => {
-      const rows = scored.filter((s) => s.dim === dim)
-      const judged = rows.filter((s) => s.score)
-      const passed = judged.filter((s) => s.score?.pass).length
-      const na = rows.length - judged.length
-      return {
-        key: dim,
-        caseRate: [judged.length > 0 && passed === judged.length ? 1 : 0, 1],
-        turnRate: [passed, judged.length],
-        participated: judged.length,
-        total: r.c.turns.length,
-        na,
-        naMissingGt: rows.filter((s) => !s.score && !hasGroundTruth(s.t, s.dim)).length,
-        error: 0,
-        agreement: { agree: 0, n: 0, stale: false },
-      }
-    })
-    const pass = scored.filter((s) => s.score?.pass).length
-    const fail = scored.filter((s) => s.score && !s.score.pass).length
-    const stats: RunStats = {
-      runId: r.runId,
-      status: 'completed',
-      caseRate: [r.c.eval?.passed ? 1 : 0, 1],
-      agreement: { agree: 0, n: 0 },
-      pass,
-      fail,
-      na: scored.length - pass - fail,
-      error: 0,
-      dims,
-      failTop: scored.filter((s) => s.score && !s.score.pass).map((s) => ({ caseId: `${r.c.caseId}#${s.t.turn}`, dim: s.dim, reason: s.score?.reason ?? '' })),
-      disagreeTop: [],
-      cost: { tokens: '—', calls: r.c.turns.filter((t) => t.judge && !t.skipped).length, fee: '—' },
-    }
-    return [r.runId, stats]
-  }),
-)
+/** 运行统计由后端 run.summary / run.detail 现算（见 lib/runs.ts），前端不留演示统计。 */
+export const runStats: Record<string, RunStats> = {}
 
 export type ReviewOption = { key: string; label: string; value: Verdict; tone: 'pass' | 'fail' | 'na' }
 
@@ -443,24 +299,5 @@ export type ReviewTurn = {
   writeConfirm?: { title: string; confirmed: boolean }
 }
 
-export const reviewTurns: ReviewTurn[] = demoTurns.map(({ c, t }) => ({
-  caseId: c.caseId,
-  turnNo: t.turn,
-  totalTurns: c.turns.length,
-  user: t.query,
-  agent: t.agentReply,
-  tools: t.actions.map((name) => ({ name, args: '', ok: true })),
-  judgments: Object.entries(turnScores(t)).map(([dim, score]) => ({
-    dim,
-    scorerId: scorerIdOfDim(dim),
-    verdict: score ? (score.pass ? 'pass' : 'fail') : 'na',
-    reason: score ? score.reason : t.skipReason || '本轮无 GT，不评',
-    evidence: score?.evidence ? { view: 'text', title: '证据分析', data: score.evidence } : undefined,
-  })),
-  workspace: { meta: t.wsMeta, before: t.wsBefore, after: t.wsAfter },
-  gt: Object.entries(t.gt)
-    .filter(([, points]) => points.length > 0)
-    .map(([key, points]) => ({ key, points })),
-  cards: t.cards,
-  writeConfirm: t.writeConfirm ? { title: t.writeConfirm, confirmed: t.writeConfirmed } : undefined,
-}))
+/** 复核用的真实轮次由后端 run.detail 转换（见 lib/runs.ts reviewTurnsFromBackend）。 */
+export const reviewTurns: ReviewTurn[] = []

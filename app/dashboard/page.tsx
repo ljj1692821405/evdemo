@@ -1,13 +1,15 @@
 import Link from 'next/link'
 import { Lock, AlertTriangle, GitCompareArrows, Coins, Clock } from 'lucide-react'
 import { PageHeader, Panel, Tag, Ratio, Th, Td, Mono, VerdictBadge, Progress } from '@/components/eval/primitives'
-import { dimensions, experiments, runStats } from '@/lib/mock-data'
-import { runContext, viewableRuns } from '@/lib/runs'
+import { dimensions } from '@/lib/mock-data'
+import { runContext, runStatsFromBackend } from '@/lib/runs'
 import { RunPicker } from '@/components/eval/run-picker'
 import { AgentDataGate } from '@/components/eval/agent-data-gate'
+import { EntityId } from '@/components/eval/entity-id'
 import { judgeDimension, pct } from '@/lib/stats'
 import { snapshotForExp } from '@/lib/capability-data'
 import { FrozenSnapshotCard } from '@/components/eval/capability-snapshot'
+import { API_BASE } from '@/lib/api-client'
 
 export const metadata = { title: '数据看板 · 评测平台' }
 
@@ -19,17 +21,86 @@ export default function DashboardPage(props: { searchParams: Promise<{ run?: str
   )
 }
 
+async function fetchRunFromBackend(runId: string) {
+  try {
+    const res = await fetch(`${API_BASE}/api/experiments/runs/${encodeURIComponent(runId)}`, {
+      headers: { 'x-org-id': 'default' },
+      cache: 'no-store',
+    })
+    if (!res.ok) return null
+    const body = await res.json()
+    return body.ok ? body.data : null
+  } catch {
+    return null
+  }
+}
+
+async function fetchExpFromBackend(experimentId: string) {
+  try {
+    const res = await fetch(`${API_BASE}/api/experiments/${encodeURIComponent(experimentId)}`, {
+      headers: { 'x-org-id': 'default' },
+      cache: 'no-store',
+    })
+    if (!res.ok) return null
+    const body = await res.json()
+    return body.ok ? body.data : null
+  } catch {
+    return null
+  }
+}
+
 async function DashboardContent({ searchParams }: { searchParams: Promise<{ run?: string }> }) {
   const { run: runId } = await searchParams
-  const ctx = runContext(runId)
+  const mockCtx = runContext(runId)
+  let ctx: typeof mockCtx = mockCtx
+
+  if (!mockCtx && runId) {
+    const runData = await fetchRunFromBackend(runId)
+    if (runData) {
+      const expData = await fetchExpFromBackend(runData.experimentId)
+      if (expData) {
+        const stats = runStatsFromBackend(runId, runData.summary ?? {}, runData.detail ?? [])
+        ctx = {
+          run: {
+            id: runId,
+            experimentId: runData.experimentId,
+            status: runData.status,
+            units: runData.units,
+            doneUnits: runData.doneUnits,
+            errors: runData.errors,
+            startedAt: (runData.startedAt || '').replace('T', ' ').slice(0, 16) || '—',
+            cost: runData.cost || '—',
+          },
+          exp: {
+            id: expData.experimentId,
+            name: expData.name,
+            snapshotId: expData.snapshotId || '',
+            scorerIds: (expData.scorerRefs || []).map((r: any) => r.id),
+            weights: expData.weights || {},
+            createdBy: expData.createdBy || '—',
+            createdAt: (expData.createdAt || '').replace('T', ' ').slice(0, 16) || '—',
+            fieldDictVersion: expData.fieldDictVersion || '',
+          },
+          dimKeys: stats.dims.map((d) => d.key),
+          stats,
+        }
+      }
+    }
+  }
+
   if (!ctx) {
     return (
       <div>
-        <PageHeader index={7} title="数据看板" />
+        <PageHeader
+          index={7}
+          title="数据看板"
+          meta={runId ? <span className="text-xs text-warn">未找到 run <Mono>{runId}</Mono>，请从下方列表重新选择</span> : undefined}
+        />
         <RunPicker basePath="/dashboard" />
       </div>
     )
   }
+
   const { stats: s, run, exp } = ctx
   const capSnap = snapshotForExp(exp.id)
   const valid = s.pass + s.fail
@@ -43,19 +114,11 @@ async function DashboardContent({ searchParams }: { searchParams: Promise<{ run?
         back="/dashboard"
         meta={
           <span className="flex flex-wrap items-center gap-2">
-            <Mono>{s.runId}</Mono>
+            <Link href={`/experiments?id=${exp.id}`} className="font-medium hover:text-foreground hover:underline">{exp.name}</Link>
             <span aria-hidden="true">·</span>
-            <Link href={`/experiments?id=${exp.id}`} className="hover:text-foreground hover:underline">{exp.name}</Link>
-            <span aria-hidden="true">·</span>
-            <Mono>{exp.snapshotId}</Mono>
-            <span aria-hidden="true">·</span>
-            <Mono>{exp.fieldDictVersion}</Mono>
-            {capSnap ? (
-              <>
-                <span aria-hidden="true">·</span>
-                <Mono>{capSnap.agentCode}@{capSnap.configVersion}</Mono>
-              </>
-            ) : null}
+            <EntityId id={s.runId} prefix="run" />
+            <EntityId id={exp.snapshotId} prefix="快照" />
+            {exp.fieldDictVersion ? <Mono className="text-muted-foreground">{exp.fieldDictVersion}</Mono> : null}
           </span>
         }
         actions={
@@ -113,7 +176,10 @@ async function DashboardContent({ searchParams }: { searchParams: Promise<{ run?
               </thead>
               <tbody className="divide-y">
                 {s.dims.map((d) => {
-                  const dim = dimensions.find((x) => x.key === d.key)!
+                  // 后端维度键可能是评分器名（如"安全性评分器"），不在 mock 的 key 表里，
+                  // 非空断言会崩；按 key/name 双匹配，再用首个维度兜底阈值。
+                  const dim = dimensions.find((x) => x.key === d.key || x.name === d.key)
+                    ?? { ...dimensions[0], key: d.key, name: d.key }
                   const j = judgeDimension(d, dim)
                   return (
                     <tr key={d.key} className="hover:bg-muted/30">

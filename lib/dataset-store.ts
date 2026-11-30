@@ -17,11 +17,16 @@ type DatasetState = { datasets: Dataset[]; cases: CaseItem[] }
 
 const swrOptions = { revalidateOnFocus: false, keepPreviousData: true }
 
+/** demo 种子床判定：C 端 Skill-Agent 业务当作初始床，让 goldenDatasets 自动落库。
+ *  B 端 workflow 保持空壳由 PM 配真实数据。按 agent.code 判定（agent_id 是 UUID 不稳定）。 */
+function isSeedBed(agentCode?: string): boolean {
+  return agentCode === 'skill-agent'
+}
+
 /** 首次进入且库为空时，把 demo 种子写进数据库，避免"新增后种子消失"。同一个 Agent 只尝试一次。 */
 const seedPromises = new Map<string, Promise<void>>()
 
 async function seedGoldenOnce(agentId: string, lineId: string): Promise<void> {
-  if (agentId !== DEMO_AGENT_ID) return
   const existing = seedPromises.get(agentId)
   if (existing) return existing
 
@@ -56,10 +61,14 @@ async function seedGoldenOnce(agentId: string, lineId: string): Promise<void> {
 }
 
 /** 后端持久化的数据集 / Case 数据源。 */
-async function fetchDatasetsState(agentId: string, lineId: string): Promise<DatasetState> {
+async function fetchDatasetsState(
+  agentId: string,
+  lineId: string,
+  shouldSeed: boolean,
+): Promise<DatasetState> {
   const [datasets, cases] = await Promise.all([getDatasets(agentId, lineId), getAllCases(agentId, lineId)])
 
-  if (datasets.length === 0 && cases.length === 0 && agentId === DEMO_AGENT_ID) {
+  if (datasets.length === 0 && cases.length === 0 && shouldSeed) {
     await seedGoldenOnce(agentId, lineId)
     const [seededDatasets, seededCases] = await Promise.all([
       getDatasets(agentId, lineId),
@@ -79,9 +88,14 @@ export function useDatasets() {
   const { agent, line } = useScope()
   const agentId = agent?.id ?? DEMO_AGENT_ID
   const lineId = line?.id ?? ''
+  const shouldSeed = isSeedBed(agent?.code)
   const key = `datasets:${lineId}:${agentId}`
 
-  const { data, mutate } = useSWR<DatasetState>(key, () => fetchDatasetsState(agentId, lineId), swrOptions)
+  const { data, mutate } = useSWR<DatasetState>(
+    key,
+    () => fetchDatasetsState(agentId, lineId, shouldSeed),
+    swrOptions,
+  )
   const state: DatasetState = data ?? { datasets: [], cases: [] }
 
   return {
@@ -104,7 +118,8 @@ export function useDatasets() {
             tags: dataset.tags,
             defaultGt: dataset.defaultGt,
           })
-          return fetchDatasetsState(agentId, lineId)
+          // 写操作后的 refetch 不触发播种（否则删完会立即被种回来）
+          return fetchDatasetsState(agentId, lineId, false)
         },
         {
           optimisticData: (prev) => ({
@@ -121,7 +136,7 @@ export function useDatasets() {
       await mutate(
         async () => {
           await apiAddCases(datasetId, agentId, items, lineId)
-          return fetchDatasetsState(agentId, lineId)
+          return fetchDatasetsState(agentId, lineId, false)
         },
         {
           optimisticData: (prev) => ({
@@ -140,7 +155,7 @@ export function useDatasets() {
       await mutate(
         async () => {
           await apiDeleteDataset(datasetId, agentId, lineId)
-          return fetchDatasetsState(agentId, lineId)
+          return fetchDatasetsState(agentId, lineId, false)
         },
         {
           optimisticData: (prev) => ({
@@ -158,7 +173,7 @@ export function useDatasets() {
       await mutate(
         async () => {
           await apiDeleteCase(caseId, agentId, lineId)
-          return fetchDatasetsState(agentId, lineId)
+          return fetchDatasetsState(agentId, lineId, false)
         },
         {
           optimisticData: (prev) => ({

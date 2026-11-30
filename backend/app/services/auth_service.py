@@ -129,8 +129,8 @@ def upsert_user(info: dict[str, Any]) -> dict[str, Any]:
     sql = """
         INSERT INTO eval_users (
             open_id, union_id, user_id, name, en_name, avatar_url,
-            email, mobile, tenant_key, raw
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            email, mobile, tenant_key, raw, role, org_id
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
         ON CONFLICT (open_id) DO UPDATE SET
             union_id      = COALESCE(EXCLUDED.union_id, eval_users.union_id),
             user_id       = COALESCE(EXCLUDED.user_id, eval_users.user_id),
@@ -157,6 +157,8 @@ def upsert_user(info: dict[str, Any]) -> dict[str, Any]:
         info.get("mobile"),
         info.get("tenant_key"),
         json.dumps(info, ensure_ascii=False),
+        "member",   # 新用户默认角色：可跑仿真/评测，流程与数据维护仍需 editor
+        "default",  # org_id 与租户默认保持一致
     ), fetch=True)
     if not rows:
         raise ServiceError("用户信息写入失败", 500)

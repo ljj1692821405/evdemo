@@ -12,6 +12,7 @@ import { useCapabilities } from '@/lib/capability-store'
 import { resolveConfig } from '@/lib/capability-data'
 import { useScope } from '@/lib/tenant-store'
 import { Panel, Mono, Th, Td, Btn, Progress, Tag } from './primitives'
+import { EntityId } from './entity-id'
 
 const statusLabel: Record<SimJobStatus, string> = {
   pending: '排队中',
@@ -239,7 +240,7 @@ export function SimulationsView() {
               return (
                 <Fragment key={j.id}>
                   <tr onClick={() => setOpenJob(open ? null : j.id)} className={cn('cursor-pointer', open ? 'bg-accent/40' : 'hover:bg-muted/40')}>
-                    <Td><Mono className="text-sm font-semibold">{j.id}</Mono></Td>
+                    <Td><EntityId id={j.id} prefix="任务" className="text-sm" /></Td>
                     <Td>
                       {j.datasetId ? datasetName(ds?.name) : <span className="text-muted-foreground">不适用</span>}
                     </Td>
@@ -272,9 +273,9 @@ export function SimulationsView() {
                     </Td>
                     <Td>
                       {j.snapshotId ? (
-                        <Mono className="text-sm">{j.snapshotId}</Mono>
+                        <EntityId id={j.snapshotId} prefix="快照" className="text-sm" />
                       ) : j.status === 'completed' ? (
-                        <Mono className="text-sm text-primary">{`snap_${j.id.replace('task_', '')}`}</Mono>
+                        <EntityId id={`snap_${j.id.replace('task_', '')}`} prefix="快照" className="text-sm" />
                       ) : (
                         <span className="text-muted-foreground">{j.status === 'failed' ? '未生成' : '不适用'}</span>
                       )}
@@ -410,7 +411,7 @@ export function SimulationsView() {
               return (
                 <Fragment key={s.id}>
                   <tr className={cn(open && 'bg-accent/40')}>
-                    <Td><Mono className="text-sm font-semibold">{s.id}</Mono></Td>
+                    <Td><EntityId id={s.id} prefix="快照" className="text-sm" /></Td>
                     <Td>{datasetName(ds?.name)}</Td>
                     <Td>
                       {s.stageId ? (

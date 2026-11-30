@@ -1,17 +1,40 @@
 /** 前端 API 客户端：统一封装后端请求。 */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://127.0.0.1:8000'
+export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://127.0.0.1:8000'
+
+/**
+ * 当前请求作用域（产线 + 业务）。
+ *
+ * 由 useScope hook 在切换时同步到这里（通过 setActiveScope），
+ * scopeHeaders() 没有显式传参时从这里读取。这样所有网络请求都会自动带上
+ * 当前选中的 pipeline/agent，不需要每个调用方记得透传 scope。
+ *
+ * module-level 全局而不是 React Context：前端有大量 `await import('@/lib/api-client')`
+ * 的动态导入（见评分器页、实验页等），用 Context 要么拿不到、要么要改 50+ 处调用。
+ */
+let activeScope: { lineId: string; agentId: string } = { lineId: '', agentId: '' }
+
+export function setActiveScope(next: { lineId: string; agentId: string }) {
+  activeScope = { lineId: next.lineId || '', agentId: next.agentId || '' }
+}
+
+export function getActiveScope() {
+  return activeScope
+}
 
 /**
  * 租户上下文请求头。
  *
  * 后端隔离维度是 (org_id, product_line_id, agent_id)，同一 Agent 内不做用户级隔离。
- * org_id 目前单组织部署，固定 default；产线与 Agent 由调用方传入（来自 useScope）。
+ * org_id 目前单组织部署，固定 default；产线与 Agent 默认从 activeScope 读取，
+ * 显式参数（历史调用方）优先，避免破坏现有行为。
  */
 export function scopeHeaders(agentId?: string, lineId?: string): Record<string, string> {
   const headers: Record<string, string> = { 'x-org-id': 'default', ...authHeaders() }
-  if (lineId) headers['x-product-line-id'] = lineId
-  if (agentId) headers['x-agent-id'] = agentId
+  const line = lineId ?? activeScope.lineId
+  const agent = agentId ?? activeScope.agentId
+  if (line) headers['x-product-line-id'] = line
+  if (agent) headers['x-agent-id'] = agent
   return headers
 }
 
@@ -19,7 +42,30 @@ export interface ApiResponse<T = any> {
   ok: boolean
   data?: T
   error?: string
+  /** 业务错误码（如 SCORER_LINT_FAILED），供前端分支处理 */
+  code?: string
+  /** 结构化错误明细（lint 逐条原因等） */
+  details?: any
 }
+
+/** 带明细的接口异常：UI 可以直接渲染 details 列表。 */
+export class ApiError extends Error {
+  code?: string
+  details?: any
+  status: number
+  constructor(message: string, status: number, code?: string, details?: any) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.details = details
+  }
+}
+
+function toApiError(res: Response, body: ApiResponse<any>, fallback: string): ApiError {
+  return new ApiError(body.error || fallback, res.status, body.code, body.details)
+}
+
 
 export interface AuthUser {
   openId: string
@@ -719,7 +765,15 @@ export async function getCapabilities(): Promise<CapabilitiesDTO> {
 
 // ========== 评分器调试台：即席试跑评判 ==========
 
+export interface JudgeInputItem {
+  name: string
+  modality: 'text' | 'image' | 'video' | 'audio'
+  value: string
+}
+
 export interface JudgeDryRunRequest {
+  /** 通用 N 入参（可多模态）；传了优先用它，后端按模态组装 image_url/video_url 块。 */
+  inputs?: JudgeInputItem[]
   userQuery?: string
   groundTruth?: string
   agentReply?: string
@@ -760,6 +814,23 @@ export async function judgeDryRun(req: JudgeDryRunRequest): Promise<JudgeDryRunR
 // 写操作后端要求 eval:write 权限（admin / editor），匿名或 member 会收到 403。
 
 /** 评分器版本记录（列表项，不含 config 大字段）。 */
+export interface ScorerSummaryDTO {
+  scorerId: string
+  version: number
+  name: string
+  capabilityId: string
+  capabilityVersion: string
+  createdAt: string
+}
+
+/** 列出可选用的评分器（每个 scorer_id 取最新版本），建实验时选择用。 */
+export async function listScorers(): Promise<ScorerSummaryDTO[]> {
+  const res = await fetch(`${API_BASE}/api/scorers`, { headers: scopeHeaders() })
+  const body = (await res.json()) as ApiResponse<{ scorers: ScorerSummaryDTO[] }>
+  if (!body.ok || !body.data) throw new Error(body.error || '获取评分器列表失败')
+  return body.data.scorers
+}
+
 export interface ScorerVersionMeta {
   id: number
   scorerId: string
@@ -808,7 +879,45 @@ export async function publishScorerVersion(input: {
     }),
   })
   const body = (await res.json()) as ApiResponse<ScorerVersionFull>
-  if (!body.ok || !body.data) throw new Error(body.error || '发布评分器失败')
+  if (!body.ok || !body.data) throw toApiError(res, body, '发布评分器失败')
+  return body.data
+}
+
+/** 校验问题条目（与后端 scorer_lint 的返回结构一致）。 */
+export interface LintIssue {
+  code: string
+  message: string
+  field?: string
+  hint?: string
+}
+
+export interface LintReport {
+  ok: boolean
+  scorerId: string
+  capabilityId: string
+  capabilityVersion: string
+  errors: LintIssue[]
+  warnings: LintIssue[]
+  summary: { errors: number; warnings: number }
+}
+
+/** 发布前校验评分器草稿（只读，不落库）。 */
+export async function lintScorer(scorerId: string, input: {
+  config: Record<string, any>
+  capabilityId?: string
+  capabilityVersion?: string
+}): Promise<LintReport> {
+  const res = await fetch(`${API_BASE}/api/scorers/${encodeURIComponent(scorerId)}/lint`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...scopeHeaders() },
+    body: JSON.stringify({
+      config: input.config,
+      capability_id: input.capabilityId ?? '',
+      capability_version: input.capabilityVersion ?? '',
+    }),
+  })
+  const body = (await res.json()) as ApiResponse<LintReport>
+  if (!body.ok || !body.data) throw toApiError(res, body, '评分器校验失败')
   return body.data
 }
 
@@ -998,17 +1107,200 @@ export async function getExperimentResolved(experimentId: string): Promise<Exper
   return body.data
 }
 
-/** 登记一次实验运行（实验首跑后引用冻结）。 */
-export async function createExperimentRun(experimentId: string, units = 0): Promise<ExperimentRunDTO> {
+export interface SnapshotListDTO {
+  snapshotId: string
+  sourceTaskId: string
+  datasetId: string
+  frozenAt: string
+  itemsCount: number
+}
+
+/** 已冻结快照列表（后端真实数据）。 */
+export async function listSnapshots(): Promise<SnapshotListDTO[]> {
+  const res = await fetch(`${API_BASE}/api/snapshots`, { headers: scopeHeaders() })
+  const body = (await res.json()) as ApiResponse<{ snapshots: SnapshotListDTO[] }>
+  if (!body.ok || !body.data) throw new Error(body.error || '获取快照列表失败')
+  return body.data.snapshots
+}
+
+/** 实验的 run 列表。 */
+export async function listExperimentRuns(experimentId: string): Promise<ExperimentRunDTO[]> {
+  const res = await fetch(`${API_BASE}/api/experiments/${encodeURIComponent(experimentId)}/runs`, {
+    headers: scopeHeaders(),
+  })
+  const body = (await res.json()) as ApiResponse<{ runs: ExperimentRunDTO[] }>
+  if (!body.ok || !body.data) throw new Error(body.error || '获取 run 列表失败')
+  return body.data.runs
+}
+
+/** 单个 run 详情（含 summary / detail）。 */
+export async function getExperimentRun(runId: string): Promise<ExperimentRunDTO> {
+  const res = await fetch(`${API_BASE}/api/experiments/runs/${encodeURIComponent(runId)}`, {
+    headers: scopeHeaders(),
+  })
+  const body = (await res.json()) as ApiResponse<ExperimentRunDTO>
+  if (!body.ok || !body.data) throw new Error(body.error || '获取 run 详情失败')
+  return body.data
+}
+
+/** 登记一次实验运行（实验首跑后引用冻结）。
+
+    options.clientNonce：幂等键。前端在"点击瞬间"生成一个 UUID；
+    网络抖动重试时带同一个 nonce，后端 5 分钟内返回已存在的 run，不会起第二次。 */
+export async function createExperimentRun(
+  experimentId: string,
+  units = 0,
+  options: { clientNonce?: string } = {},
+): Promise<ExperimentRunDTO & { idempotent?: boolean }> {
   const res = await fetch(`${API_BASE}/api/experiments/${encodeURIComponent(experimentId)}/runs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...scopeHeaders() },
-    body: JSON.stringify({ units }),
+    body: JSON.stringify({ units, client_nonce: options.clientNonce ?? '' }),
   })
-  const body = (await res.json()) as ApiResponse<ExperimentRunDTO>
-  if (!body.ok || !body.data) throw new Error(body.error || '创建实验运行失败')
+  const body = (await res.json()) as ApiResponse<ExperimentRunDTO & { idempotent?: boolean }>
+  if (!body.ok || !body.data) throw toApiError(res, body, '创建实验运行失败')
+  return body.data
+}
+
+/** 按上次配置重跑同一个实验（不改 snapshot/scorerRefs）。 */
+export async function rerunExperiment(
+  experimentId: string,
+  options: { clientNonce?: string } = {},
+): Promise<ExperimentRunDTO & { idempotent?: boolean }> {
+  const res = await fetch(`${API_BASE}/api/experiments/${encodeURIComponent(experimentId)}/rerun`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...scopeHeaders() },
+    body: JSON.stringify({ client_nonce: options.clientNonce ?? '' }),
+  })
+  const body = (await res.json()) as ApiResponse<ExperimentRunDTO & { idempotent?: boolean }>
+  if (!body.ok || !body.data) throw toApiError(res, body, '重跑实验失败')
+  return body.data
+}
+
+/** 取消一次正在排队 / 运行中的 run。
+ *
+ *  语义是协作式：后端只是把 status 置为 cancelled，运行器下一次 2 秒巡检时才真正停下。
+ *  已完成的 run 返回时 cancelled=false。 */
+export async function cancelExperimentRun(
+  runId: string,
+): Promise<ExperimentRunDTO & { cancelled?: boolean; note?: string }> {
+  const res = await fetch(`${API_BASE}/api/experiments/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+    headers: scopeHeaders(),
+  })
+  const body = (await res.json()) as ApiResponse<ExperimentRunDTO & { cancelled?: boolean; note?: string }>
+  if (!body.ok || !body.data) throw toApiError(res, body, '取消 run 失败')
   return body.data
 }
 
 
+
+// ─── 产线管理 ───────────────────────────────────────────
+
+export interface PipelineNodeDTO {
+  id: string
+  pipelineId: string
+  code: string
+  name: string
+  stage: 'text' | 'visual' | 'input'
+  ordinal: number
+  producesArtifact: string
+  dataSource: Record<string, any>
+  evalTypes: string[]
+  pendingQuestions: string[]
+  enabled: boolean
+  createdAt: string
+}
+
+export interface PipelineDTO {
+  id: string
+  name: string
+  code: string
+  bizType: 'agent' | 'workflow'
+  owner: string
+  desc: string
+  enabled: boolean
+  config: Record<string, any>
+  nodeCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+/** 获取所有产线。 */
+export async function listPipelines(): Promise<PipelineDTO[]> {
+  const res = await fetch(`${API_BASE}/api/pipelines`, { headers: scopeHeaders() })
+  const body = (await res.json()) as ApiResponse<{ pipelines: PipelineDTO[] }>
+  if (!body.ok || !body.data) throw new Error(body.error || '获取产线列表失败')
+  return body.data.pipelines
+}
+
+/** 新建产线。 */
+export async function createPipeline(params: {
+  name: string
+  code: string
+  bizType?: string
+  owner?: string
+  description?: string
+}): Promise<PipelineDTO> {
+  const res = await fetch(`${API_BASE}/api/pipelines`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...scopeHeaders() },
+    body: JSON.stringify({ name: params.name, code: params.code, biz_type: params.bizType ?? 'workflow', owner: params.owner ?? '', description: params.description ?? '' }),
+  })
+  const body = (await res.json()) as ApiResponse<PipelineDTO>
+  if (!body.ok || !body.data) throw toApiError(res, body, '创建产线失败')
+  return body.data
+}
+
+/** 更新产线基本信息。 */
+export async function updatePipeline(id: string, patch: Partial<Pick<PipelineDTO, 'name' | 'owner' | 'desc' | 'enabled'>>): Promise<PipelineDTO> {
+  const res = await fetch(`${API_BASE}/api/pipelines/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...scopeHeaders() },
+    body: JSON.stringify({ name: patch.name, owner: patch.owner, description: patch.desc, enabled: patch.enabled }),
+  })
+  const body = (await res.json()) as ApiResponse<PipelineDTO>
+  if (!body.ok || !body.data) throw toApiError(res, body, '更新产线失败')
+  return body.data
+}
+
+/** 删除产线。 */
+export async function deletePipeline(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/pipelines/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: scopeHeaders(),
+  })
+  const body = (await res.json()) as ApiResponse<unknown>
+  if (!body.ok) throw toApiError(res, body, '删除产线失败')
+}
+
+/** 获取产线节点列表。 */
+export async function listPipelineNodes(pipelineId: string): Promise<PipelineNodeDTO[]> {
+  const res = await fetch(`${API_BASE}/api/pipelines/${encodeURIComponent(pipelineId)}/nodes`, { headers: scopeHeaders() })
+  const body = (await res.json()) as ApiResponse<{ nodes: PipelineNodeDTO[] }>
+  if (!body.ok || !body.data) throw new Error(body.error || '获取节点列表失败')
+  return body.data.nodes
+}
+
+export interface PipelineAgentDTO {
+  id: string
+  pipelineId: string
+  name: string
+  code: string
+  endpoint: string
+  protocol: string
+  owner: string
+  desc: string
+  enabled: boolean
+  config: Record<string, any>
+  createdAt: string
+}
+
+/** 获取某条产线下的业务列表（侧边栏「业务」下拉）。 */
+export async function listPipelineAgents(pipelineId: string): Promise<PipelineAgentDTO[]> {
+  const res = await fetch(`${API_BASE}/api/pipelines/${encodeURIComponent(pipelineId)}/agents`, { headers: scopeHeaders() })
+  const body = (await res.json()) as ApiResponse<{ agents: PipelineAgentDTO[] }>
+  if (!body.ok || !body.data) throw new Error(body.error || '获取业务列表失败')
+  return body.data.agents
+}
 

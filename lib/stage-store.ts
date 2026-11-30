@@ -1,7 +1,8 @@
 'use client'
 
-import { useCallback } from 'react'
+import { useCallback, useEffect } from 'react'
 import { useShared } from './field-dict-store'
+import { useScope } from './tenant-store'
 
 export type StageVersionRef = { code: string; name: string; version: string }
 
@@ -113,19 +114,42 @@ const sameConfig = (a: StageConfigVersion, b: FreezeInput) =>
   JSON.stringify(a.skillVersionRefs) === JSON.stringify(b.skillVersionRefs) &&
   JSON.stringify(a.toolVersionRefs) === JSON.stringify(b.toolVersionRefs)
 
+/** 老种子里所有阶段都挂在 demo agent 上，新架构下业务 agent_id 已换成真实值。 */
+const SEED_AGENT_ID = 'ag_skill'
+
 export function useStages(agentId?: string) {
+  const { agent } = useScope()
   const [all, setAll] = useShared<AgentStage[]>('agent-stages', seedStages)
-  const stages = agentId ? all.filter((s) => s.agentId === agentId) : all
+
+  // 种子床（C 端 Skill-Agent）首次读取时，把 demo 阶段归位到当前业务 id，
+  // 与后端 migrate_legacy_scope.py 做的事一致：只搬归属，不改内容。
+  const seedBed = agent?.code === 'skill-agent'
+  const liveAgentId = agent?.id ?? ''
+  useEffect(() => {
+    if (!seedBed || !liveAgentId || liveAgentId === SEED_AGENT_ID) return
+    setAll((prev) =>
+      prev.some((s) => s.agentId === liveAgentId)
+        ? prev
+        : prev.map((s) => (s.agentId === SEED_AGENT_ID ? { ...s, agentId: liveAgentId } : s)),
+    )
+  }, [seedBed, liveAgentId, setAll])
+
+  // 归位 effect 跑完之前先按别名匹配，避免首帧闪一下空阶段列表
+  const effectiveIdOf = (s: AgentStage) =>
+    seedBed && s.agentId === SEED_AGENT_ID ? (liveAgentId || SEED_AGENT_ID) : s.agentId
+
+  const stages = agentId ? all.filter((s) => effectiveIdOf(s) === agentId) : all
   const currentStage = stages.find((s) => !s.endedAt)
 
   const createStage = useCallback(
     (input: { agentId: string; name: string; startedAt: string }) => {
-      const seq = all.filter((s) => s.agentId === input.agentId).length + 1
+      const seq = all.filter((s) => effectiveIdOf(s) === input.agentId).length + 1
       const created: AgentStage = { ...input, id: `stg_${Date.now()}`, seq, configVersions: [] }
       setAll((prev) => [...prev.map((s) => (s.agentId === input.agentId && !s.endedAt ? { ...s, endedAt: input.startedAt } : s)), created])
       return created
     },
-    [all, setAll],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [all, setAll, seedBed, liveAgentId],
   )
 
   const freezeConfigVersion = useCallback(

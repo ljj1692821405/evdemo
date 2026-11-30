@@ -110,6 +110,19 @@ def publish_version(
     if not capability_id:
         capability_id = str(config.get("referenceCapabilityId") or "")
 
+    # 绑定能力时不强制前端传版本：落库时补成「当前最新版本」。
+    # 否则运行器按 "1" 去找 "1.0.0" 会报「能力不存在」。
+    if capability_id and not capability_version:
+        try:
+            from ..capability_management import capability_version_service
+
+            latest = capability_version_service.latest_version(capability_id)
+            if latest:
+                capability_version = str(latest.get("version") or "")
+        except Exception:
+            # 查不到就留空，运行器侧会回落到最新版本
+            capability_version = ""
+
     sql = """
         INSERT INTO eval_scorer_versions (
             scorer_id, version, org_id, product_line_id, agent_id,
@@ -169,6 +182,57 @@ def list_versions(scorer_id: str, limit: int = 50) -> list[dict[str, Any]]:
     except ServiceError as exc:
         raise ServiceError(f"查询评分器版本失败：{exc.message}", 500) from exc
     return [row_to_version(r, with_config=False) for r in rows]
+
+
+def list_published(limit: int = 100) -> list[dict[str, Any]]:
+    """列出可供选用的评分器（每个 scorer_id 取最新版本）。
+
+    过滤规则：
+      - 平台内置（org_id='system'）始终可见：内置评分器是跨租户基线能力
+      - 当前租户的评分器按 (org_id, product_line_id, agent_id) 三元组过滤
+      - 产线/业务为空时不加对应条件（兼容历史无归属数据）
+    """
+    from ...tenant import resolve_agent, resolve_org, resolve_product_line
+
+    org = resolve_org(None)
+    line = resolve_product_line(None)
+    agent = resolve_agent(None)
+
+    # 构造当前租户的作用域条件：内置 + 当前租户的「可见评分器」合取
+    scope_clauses = ["org_id = %s"]
+    scope_params: list[object] = [org]
+    if line:
+        scope_clauses.append("product_line_id = %s")
+        scope_params.append(line)
+    if agent:
+        scope_clauses.append("agent_id = %s")
+        scope_params.append(agent)
+
+    # 内置分支（org_id='system'）无条件 OR 进来——否则任何租户都看不到基线评分器
+    where = f"(({' AND '.join(scope_clauses)}) OR org_id = 'system')"
+
+    sql = f"""
+        SELECT DISTINCT ON (scorer_id)
+               scorer_id, version, name, capability_id, capability_version, created_at
+        FROM eval_scorer_versions
+        WHERE {where}
+        ORDER BY scorer_id, version DESC
+    """
+    try:
+        rows = query(sql, params=tuple(scope_params), limit=limit)
+    except ServiceError as exc:
+        raise ServiceError(f"查询评分器列表失败：{exc.message}", 500) from exc
+    return [
+        {
+            "scorerId": r.get("scorer_id"),
+            "version": r.get("version"),
+            "name": r.get("name") or r.get("scorer_id"),
+            "capabilityId": r.get("capability_id") or "",
+            "capabilityVersion": r.get("capability_version") or "",
+            "createdAt": str(r.get("created_at") or ""),
+        }
+        for r in rows
+    ]
 
 
 def get_version(scorer_id: str, version: int) -> dict[str, Any] | None:

@@ -16,11 +16,22 @@ from pydantic import BaseModel, Field
 from .. import rbac
 from ..responses import ServiceError, ok
 from ..services.scorer_management import scorer_version_service
+from ..services.scorer_management import scorer_lint
 
 router = APIRouter(prefix="/api/scorers", tags=["评分器版本"])
 
 
 # ========== 请求模型 ==========
+
+class LintScorerRequest(BaseModel):
+    """发布前校验：只读，不落库，给前端实时红字用。"""
+
+    config: dict[str, Any] = Field(description="评分器草稿完整配置")
+    capabilityId: str = Field(default="", alias="capability_id")
+    capabilityVersion: str = Field(default="", alias="capability_version")
+
+    model_config = {"populate_by_name": True}
+
 
 class PublishScorerRequest(BaseModel):
     """发布评分器：把前端草稿固化成不可变版本。"""
@@ -46,6 +57,31 @@ class PublishScorerRequest(BaseModel):
 
 # ========== 发布 ==========
 
+@router.get("")
+async def list_scorers(limit: int = Query(100, ge=1, le=200)) -> dict[str, Any]:
+    """列出可选用的评分器（每个 scorer_id 取最新版本），供建实验时选择。
+
+    包含平台内置（org_id='system'）与当前组织的评分器。
+    """
+    scorers = scorer_version_service.list_published(limit=limit)
+    return ok({"scorers": scorers, "total": len(scorers)})
+
+
+@router.post("/{scorer_id}/lint")
+async def lint_scorer(
+    scorer_id: str,
+    req: LintScorerRequest,
+    _role: str = rbac.require(rbac.PERM_EVAL_WRITE),
+) -> dict[str, Any]:
+    """校验评分器草稿（字段/模态/提示词/脚本/输出维度），不落库。"""
+    return ok(scorer_lint.lint_scorer_config(
+        req.config,
+        scorer_id=scorer_id,
+        capability_id=req.capabilityId,
+        capability_version=req.capabilityVersion,
+    ))
+
+
 @router.post("/{scorer_id}/publish")
 async def publish_scorer_version(
     scorer_id: str,
@@ -53,6 +89,20 @@ async def publish_scorer_version(
     _role: str = rbac.require(rbac.PERM_EVAL_WRITE),
 ) -> dict[str, Any]:
     """发布评分器版本（append-only，同一版本号不可覆盖）。"""
+    report = scorer_lint.lint_scorer_config(
+        req.config,
+        scorer_id=scorer_id,
+        capability_id=req.capabilityId,
+        capability_version=req.capabilityVersion,
+        strict_capability=True,
+    )
+    if report["errors"]:
+        raise ServiceError(
+            "评分器配置校验未通过，已阻止发布",
+            400,
+            code="SCORER_LINT_FAILED",
+            details=report["errors"],
+        )
     published = scorer_version_service.publish_version(
         scorer_id,
         req.config,

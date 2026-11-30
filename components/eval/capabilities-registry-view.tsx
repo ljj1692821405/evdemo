@@ -1024,21 +1024,17 @@ export function CapabilitiesRegistryView() {
                         {!streamingContent && !debugResult ? (
                           <div className="flex flex-col items-center justify-center p-12 text-center text-muted-foreground">
                             <Play className="size-8 opacity-25 mb-2" />
-                            <p className="text-xs">点击上方“试跑真机评测”按钮</p>
-                            <p className="text-[11px] text-muted-foreground/80 mt-0.5">
-                              支持从左上方选择真实 Case 自动灌入测试数据
-                            </p>
+                            <p className="text-xs">试跑真机评测</p>
                           </div>
                         ) : null}
                       </div>
 
                       {/* 底部引导 */}
                       {debugResult && (
-                        <div className="border-t pt-3 flex items-center justify-between text-[11px] text-muted-foreground">
-                          <span>测试满意？可直接基于此配置上线评测维度</span>
+                        <div className="border-t pt-3 flex items-center justify-end text-[11px]">
                           <a href={`/scorers?importCap=${currentCap.id}`}>
                             <span className="text-primary font-semibold hover:underline flex items-center gap-1 cursor-pointer">
-                              立即派生维度 <ArrowRight className="size-3" />
+                              派生评测维度 <ArrowRight className="size-3" />
                             </span>
                           </a>
                         </div>
@@ -1051,8 +1047,7 @@ export function CapabilitiesRegistryView() {
               {/* Tab 3: 输入插槽字典详表 */}
               {viewTab === 'inputs' && (
                 <div className="mt-4 space-y-3 text-xs">
-                  <div className="rounded-md border bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground flex items-center justify-between">
-                    <span>提示：此处定义为标准推荐插槽。在业务维度配置时，支持从仿真集中自由提取任意数量（1 ~ 100+）的字段组合传入。</span>
+                  <div className="flex items-center justify-end">
                     <Tag tone="pass" className="text-[10px]">字段数量不设限</Tag>
                   </div>
                   <div className="overflow-x-auto rounded-lg border">

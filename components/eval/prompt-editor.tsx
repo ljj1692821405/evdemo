@@ -7,12 +7,18 @@ import { cn } from '@/lib/utils'
 import { Mono, Tag } from './primitives'
 import { useFieldDict } from '@/lib/field-dict-store'
 
+/**
+ * 裁判模型候选。取自后端 model_capabilities 已实测登记的名字（裸名 + 阵营前缀），
+ * 运行器会剥掉前缀后查能力表；带视频的模型放在最后，便于配置多模态维度时选择。
+ */
 export const judgeModels = [
+  'openai/gpt-5.4',
   'openai/gpt-5.4-mini',
-  'openai/gpt-5-mini',
-  'openai/gpt-5',
-  'anthropic/claude-sonnet-4.5',
-  'google/gemini-2.5-flash',
+  'anthropic/claude-sonnet-5',
+  'google/gemini-2.5-pro',
+  'google/gemini-3.5-flash',
+  'doubao/doubao-seed-2.1-pro',
+  'qwen/qwen3.8-max',
 ]
 
 const VAR_RE = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g
@@ -104,6 +110,13 @@ export function PromptEditor({
               onChange={(e) => onChange({ judgeModel: e.target.value })}
               className="h-8 rounded-md border border-input bg-card px-2 font-mono text-xs disabled:cursor-not-allowed disabled:opacity-60"
             >
+              {/* 历史版本里的模型可能不在候选列表（改过名/自定义），
+                  保留它作为选项，避免下拉静默显示成第一项、保存时把配置改掉。 */}
+              {model && !judgeModels.includes(model) ? (
+                <option key={model} value={model}>
+                  {model}（当前配置）
+                </option>
+              ) : null}
               {judgeModels.map((m) => (
                 <option key={m} value={m}>
                   {m}

@@ -18,7 +18,6 @@ import {
 import { cn } from '@/lib/utils'
 import { resolveEntry, useFieldDict } from '@/lib/field-dict-store'
 import { useAgentShared } from '@/lib/tenant-store'
-import { demoData, shortTime, turnFieldValues } from '@/lib/demo-data'
 import { fieldDict } from '@/lib/mock-data'
 import { Panel, Tag, Mono } from './primitives'
 
@@ -40,7 +39,8 @@ type Script = {
 
 type CacheEntry = { key: string; status: 'cached' | 'computing' | 'error'; at: string; by: string; tok: number }
 
-const demoTurnValues = demoData.cases.flatMap((c) => c.turns.map((t) => ({ c, t, values: turnFieldValues(c, t) })))
+/** 演示轨迹已移除；样例值留空，接入后端后再填充。 */
+const demoTurnValues: { values: Record<string, string | null> }[] = []
 
 const outputNode = (name: string): FieldNode => {
   const sample = demoTurnValues.find((x) => x.values[name])?.values[name] ?? ''
@@ -64,23 +64,12 @@ const initialScripts: Script[] = scriptDefs.map((d) => ({
   versions: [{ v: 'v1', status: 'published' }],
   inputs: d.inputs,
   outputs: d.outputs.map(outputNode),
-  code: demoData.scripts[d.id] ?? '',
+  code: '',
   consumers: d.consumers,
 }))
 
 const cacheByScript: Record<string, CacheEntry[]> = Object.fromEntries(
-  scriptDefs.map((d) => [
-    d.id,
-    demoTurnValues
-      .filter((x) => d.outputs.some((o) => x.values[o]))
-      .map((x) => ({
-        key: `${x.c.caseId}#${x.t.turn}`,
-        status: 'cached' as const,
-        at: shortTime(x.c.runTime),
-        by: d.consumers[0],
-        tok: Math.round(d.outputs.reduce((n, o) => n + (x.values[o]?.length ?? 0), 0) * 1.4),
-      })),
-  ]),
+  scriptDefs.map((d) => [d.id, []]),
 )
 
 type RunState = 'idle' | 'running' | 'done'

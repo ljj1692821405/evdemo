@@ -238,8 +238,18 @@ def update_run(
     summary: dict[str, Any] | None = None,
     detail: list[Any] | None = None,
     finished: bool = False,
+    summary_merge: bool = True,
 ) -> dict[str, Any] | None:
-    """更新运行进度/结果。finished=True 时写入 finished_at。"""
+    """更新运行进度/结果。finished=True 时写入 finished_at。
+
+    summary_merge（默认 True）：
+      - True 时用 JSONB `||` 合并（右侧覆盖左侧同名键），保留调用方没传的字段。
+        这解决了 run 生命周期里多个阶段写 summary 导致前面写的字段被静默清掉的问题
+        （典型案例：create_run 写入的 clientNonce 被 _finish_run 的完整 summary 冲掉）。
+      - False 时整段替换（保留给「显式清空」场景，当前无人使用，留口子以免需要时再改）。
+    detail 始终整段替换：它是一个数组，merge 没有良定义，而且写 detail 的调用只有
+      _finish_run 一处，意图就是最终结果，不存在"追加"需求。
+    """
     sets: list[str] = []
     params: list[Any] = []
     if status is not None:
@@ -255,7 +265,11 @@ def update_run(
         sets.append("cost = %s")
         params.append(cost)
     if summary is not None:
-        sets.append("summary = %s")
+        if summary_merge:
+            # COALESCE 兜底：老数据 summary 可能是 NULL，直接 `||` 会得 NULL。
+            sets.append("summary = COALESCE(summary, '{}'::jsonb) || %s::jsonb")
+        else:
+            sets.append("summary = %s")
         params.append(_json_obj(summary))
     if detail is not None:
         sets.append("detail = %s")
@@ -271,6 +285,57 @@ def update_run(
     except ServiceError as exc:
         raise ServiceError(f"更新实验运行失败：{exc.message}", 500) from exc
     return row_to_run(rows[0]) if rows else None
+
+
+def mark_run_cancelled(run_id: str, reason: str = "") -> dict[str, Any] | None:
+    """把 run 标成 cancelled（供取消端点 / 僵尸回收共用）。
+
+    只当 run 还在 queued/running 时才改，避免把已 completed 的 run 回改成 cancelled。
+    用 WHERE 子句约束，一次往返完成，不走先查后更新。
+    """
+    sql = f"""
+        UPDATE eval_experiment_runs
+        SET status = 'cancelled',
+            finished_at = CURRENT_TIMESTAMP,
+            summary = COALESCE(summary, '{{}}'::jsonb) || %s::jsonb
+        WHERE run_id = %s AND status IN ('queued', 'running')
+        RETURNING {_RUN_FIELDS}
+    """
+    try:
+        rows = execute(
+            sql,
+            params=(_json_obj({"cancelReason": reason or "manual"}), run_id),
+            fetch=True,
+            limit=1,
+        )
+    except ServiceError as exc:
+        raise ServiceError(f"取消 run 失败：{exc.message}", 500) from exc
+    return row_to_run(rows[0]) if rows else None
+
+
+def reap_stale_runs(stale_minutes: int = 60) -> int:
+    """回收僵尸 run：status 仍为 queued/running，但 `stale_minutes` 内没有任何写入。
+
+    判据用 started_at（没有专门的 heartbeat 列，加列会动表结构）：
+    一次 run 从创建到完成通常不超过几分钟；超过 1 小时还停在 queued/running
+    几乎可以肯定是进程崩了。标 failed 后前端能再起新 run。
+    """
+    sql = """
+        UPDATE eval_experiment_runs
+        SET status = 'failed',
+            finished_at = CURRENT_TIMESTAMP,
+            summary = COALESCE(summary, '{}'::jsonb) || %s::jsonb
+        WHERE status IN ('queued', 'running')
+          AND started_at < CURRENT_TIMESTAMP - make_interval(mins => %s)
+    """
+    try:
+        affected = execute(
+            sql,
+            params=(_json_obj({"error": "stale run reaped（进程疑似崩溃，自动回收）"}), int(stale_minutes)),
+        )
+    except ServiceError as exc:
+        raise ServiceError(f"回收僵尸 run 失败：{exc.message}", 500) from exc
+    return int(affected or 0)
 
 
 def get_run(run_id: str) -> dict[str, Any] | None:
@@ -295,5 +360,57 @@ def list_runs(experiment_id: str, limit: int = 50) -> list[dict[str, Any]]:
     except ServiceError as exc:
         raise ServiceError(f"查询实验运行列表失败：{exc.message}", 500) from exc
     return [row_to_run(r) for r in rows]
+
+
+def find_active_run(experiment_id: str) -> dict[str, Any] | None:
+    """找到实验「还在跑 / 排队」的 run（跨进程互斥用）。
+
+    判据：status ∈ {queued, running} 且 started_at 不超过 1 天前（避免老僵尸任务挡新 run）。
+    实际的崩溃回收要靠租约/心跳，但那套只在 task_executor 上有；
+    实验运行器用这个兜底，起码不会把 10 天前的死 run 当成"有人在跑"。
+    """
+    sql = f"""
+        SELECT {_RUN_FIELDS}
+        FROM eval_experiment_runs
+        WHERE experiment_id = %s
+          AND status IN ('queued', 'running')
+          AND started_at > CURRENT_TIMESTAMP - INTERVAL '1 day'
+        ORDER BY started_at DESC
+        LIMIT 1
+    """
+    try:
+        rows = query(sql, params=(experiment_id,), limit=1)
+    except ServiceError as exc:
+        raise ServiceError(f"查询活跃 run 失败：{exc.message}", 500) from exc
+    return row_to_run(rows[0]) if rows else None
+
+
+def find_run_by_nonce(
+    experiment_id: str,
+    client_nonce: str,
+    *,
+    window_minutes: int = 5,
+) -> dict[str, Any] | None:
+    """按 (experiment_id, clientNonce) 查近期 run，实现创建幂等。
+
+    nonce 存在 summary.clientNonce 字段里；之所以不单独开列，是因为这是一次性联调值，
+    加列会影响已有表结构 & 其他查询，不值得。JSONB 走 ->> 操作即可。
+    """
+    if not client_nonce:
+        return None
+    sql = f"""
+        SELECT {_RUN_FIELDS}
+        FROM eval_experiment_runs
+        WHERE experiment_id = %s
+          AND summary->>'clientNonce' = %s
+          AND started_at > CURRENT_TIMESTAMP - make_interval(mins => %s)
+        ORDER BY started_at DESC
+        LIMIT 1
+    """
+    try:
+        rows = query(sql, params=(experiment_id, client_nonce, int(window_minutes)), limit=1)
+    except ServiceError as exc:
+        raise ServiceError(f"查询幂等 run 失败：{exc.message}", 500) from exc
+    return row_to_run(rows[0]) if rows else None
 
 

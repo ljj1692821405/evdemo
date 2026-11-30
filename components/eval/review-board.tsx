@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronLeft, ChevronRight, MessageSquare, Bot, Wrench, Gavel, FileDiff, Zap, Check, X, ScrollText, GitCompareArrows, ListChecks, MessageSquarePlus, LayoutTemplate, ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { dimensions, reviewSchema, reviewTurns as allTurns, type Verdict } from '@/lib/mock-data'
+import { dimensions, reviewSchema, reviewTurns as mockTurns, type ReviewTurn, type Verdict } from '@/lib/mock-data'
 import { agreementStats, pct } from '@/lib/stats'
 import { Tag, VerdictBadge, Mono, Progress, Btn } from './primitives'
 import { EvidenceView } from './evidence-view'
@@ -12,10 +12,12 @@ import { useAnnotationTemplateStore } from '@/lib/annotation-template-store'
 
 const key = (c: string, t: number, d: string) => `${c}#${t}#${d}`
 
-export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
+export function ReviewBoard({ dimKeys, turns }: { dimKeys: string[]; turns?: ReviewTurn[] }) {
+  // 有后端真实数据就用真实数据；否则回落到演示数据（保持原有演示路径不坏）
+  const source = turns && turns.length > 0 ? turns : mockTurns
   const reviewTurns = useMemo(
-    () => allTurns.map((t) => ({ ...t, judgments: t.judgments.filter((j) => dimKeys.includes(j.dim)) })).filter((t) => t.judgments.length > 0),
-    [dimKeys],
+    () => source.map((t) => ({ ...t, judgments: t.judgments.filter((j) => dimKeys.includes(j.dim)) })).filter((t) => t.judgments.length > 0),
+    [source, dimKeys],
   )
   const [idx, setIdx] = useState(0)
   const [focusDim, setFocusDim] = useState(0)
@@ -30,7 +32,7 @@ export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
   const currentTpl = templates.find((t) => t.id === selectedTplId) || activeTemplate
 
   const turn = reviewTurns[idx]
-  const turnKey = `${turn.caseId}#${turn.turnNo}`
+  const turnKey = turn ? `${turn.caseId}#${turn.turnNo}` : ''
 
   const go = useCallback((delta: number) => {
     setIdx((i) => Math.min(reviewTurns.length - 1, Math.max(0, i + delta)))
@@ -40,12 +42,16 @@ export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
 
   const apply = useCallback(
     (value: Verdict) => {
+      if (!turn) return
       const j = turn.judgments[focusDim]
+      if (!j) return
       setHuman((h) => ({ ...h, [key(turn.caseId, turn.turnNo, j.dim)]: value }))
       setFocusDim((f) => Math.min(turn.judgments.length - 1, f + 1))
     },
     [turn, focusDim],
   )
+
+  const judgmentCount = turn?.judgments.length ?? 0
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -59,10 +65,11 @@ export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
       if (opt) { e.preventDefault(); apply(opt.value); return }
       if (e.key === 'j' || e.key === 'ArrowRight') { e.preventDefault(); go(1) }
       else if (e.key === 'k' || e.key === 'ArrowLeft') { e.preventDefault(); go(-1) }
-      else if (e.key === 'ArrowDown') { e.preventDefault(); setFocusDim((f) => Math.min(turn.judgments.length - 1, f + 1)) }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); setFocusDim((f) => Math.min(judgmentCount - 1, f + 1)) }
       else if (e.key === 'ArrowUp') { e.preventDefault(); setFocusDim((f) => Math.max(0, f - 1)) }
       else if (e.key === 'n') {
         e.preventDefault()
+        if (!turn) return
         const j = turn.judgments[focusDim]
         if (j) {
           const k = key(turn.caseId, turn.turnNo, j.dim)
@@ -73,7 +80,7 @@ export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [apply, go, turn.judgments.length])
+  }, [apply, go, judgmentCount, turn, focusDim])
 
   const stats = useMemo(() => {
     const all = reviewTurns.flatMap((t) => t.judgments.map((j) => ({ t, j })))
@@ -88,6 +95,14 @@ export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
       humanPass: pairs.filter((p) => p.human === 'pass').length,
     }
   }, [human, reviewTurns])
+
+  if (!turn) {
+    return (
+      <div className="p-10 text-center text-sm text-muted-foreground">
+        该 run 没有可核对的判定结果（detail 为空或全部样本执行失败）。
+      </div>
+    )
+  }
 
   const long = turn.agent.length > 240
 
@@ -267,14 +282,19 @@ export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
             </Section>
           ) : null}
 
-          <Section icon={FileDiff} n={5} label="工作区">
-            <WorkspaceDiff key={turnKey} meta={turn.workspace.meta} before={turn.workspace.before} after={turn.workspace.after} />
-          </Section>
+          {turn.workspace.before || turn.workspace.after || turn.workspace.meta.length > 0 ? (
+            <Section icon={FileDiff} n={5} label="工作区">
+              <WorkspaceDiff key={turnKey} meta={turn.workspace.meta} before={turn.workspace.before} after={turn.workspace.after} />
+            </Section>
+          ) : null}
 
           <Section icon={Gavel} n={6} label="裁判审计">
             <ul className="flex flex-col gap-3">
               {turn.judgments.map((j, i) => {
-                const dim = dimensions.find((d) => d.key === j.dim)!
+                // 真实维度名（如"安全风险处理正确率"）不在 mock 的 key 表里，
+                // 用 !! 会直接崩；按 key 或 name 双匹配，都找不到就用 dim 原值兜底。
+                const dim = dimensions.find((d) => d.key === j.dim || d.name === j.dim)
+                const dimName = dim?.name ?? j.dim
                 const k = key(turn.caseId, turn.turnNo, j.dim)
                 const h = human[k]
                 const focused = i === focusDim
@@ -292,12 +312,12 @@ export function ReviewBoard({ dimKeys }: { dimKeys: string[] }) {
                     )}
                   >
                     <div className="flex flex-wrap items-center gap-2">
-                      <Mono className="text-muted-foreground">{j.dim}</Mono>
-                      <span className="text-sm font-semibold">{dim.name}</span>
+                      <Mono className="text-muted-foreground">{j.scorerId || j.dim}</Mono>
+                      <span className="text-sm font-semibold">{dimName}</span>
                       <VerdictBadge verdict={j.verdict} />
                       {j.shortCircuit ? <Tag tone="primary" className="gap-1"><Zap className="size-3" aria-hidden="true" />short_circuit</Tag> : null}
                       {isDisagree ? <Tag tone="warn" className="gap-1 font-semibold"><GitCompareArrows className="size-3" aria-hidden="true" />判定分歧</Tag> : null}
-                      <div className="ml-auto flex items-center gap-1.5" role="radiogroup" aria-label={`${dim.name} 人工判定`}>
+                      <div className="ml-auto flex items-center gap-1.5" role="radiogroup" aria-label={`${dimName} 人工判定`}>
                         {reviewSchema.options.map((o) => {
                           const active = h === o.value
                           return (
